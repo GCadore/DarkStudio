@@ -1,0 +1,18 @@
+[package]
+name = "darkops-cli"
+version.workspace = true
+edition.workspace = true
+description = "Interface de terminal (CLI) do DarkOps para rodar e aprovar jobs"
+
+[[bin]]
+name = "darkops"
+path = "src/main.rs"
+
+[dependencies]
+darkops-core = { path = "../darkops-core" }
+tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+dotenvy.workspace = true

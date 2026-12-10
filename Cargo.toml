@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/darkops-core",
+    "crates/darkops-cli",
+    "crates/darkops-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+description = "DarkOps — Orquestrador Multi-Canal Determinístico (DAG) em Rust + GPUI"
+
+[workspace.dependencies]
+tokio = { version = "1.42", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+axum = { version = "0.7", features = ["macros"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+thiserror = "2.0"
+dotenvy = "0.15"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+tempfile = "3.14"
+wiremock = "0.6"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

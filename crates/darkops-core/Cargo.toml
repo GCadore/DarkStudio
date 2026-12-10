@@ -1,0 +1,29 @@
+[package]
+name = "darkops-core"
+version.workspace = true
+edition.workspace = true
+description = "Motor DAG determinístico, SQLite WAL, clients HTTP, workers e telemetria do DarkOps"
+
+[dependencies]
+tokio.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+sqlx.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+image.workspace = true
+base64.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+tower.workspace = true
+http-body-util.workspace = true

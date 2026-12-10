@@ -1,0 +1,44 @@
+slug: "arquivos-ocultos"
+name: "Arquivos Ocultos"
+drive_dir: "G:/Canais/Arquivos_Ocultos"
+license_type: "Original / Domínio Público"
+wpm_target: 150
+max_job_cost_usd: 3.50
+daily_budget_usd: 10.0
+
+models:
+  ideation: "claude-sonnet-4-6"
+  dossier: "claude-sonnet-4-6"
+  script: "claude-opus-4-6"
+  risk_check: "claude-haiku-4-5"
+  vision_filter: "claude-haiku-4-5"
+  metadata: "claude-haiku-4-5"
+  learning: "claude-haiku-4-5"
+
+ingestion:
+  firecrawl_url: "http://localhost:3002/v2/scrape"
+  firecrawl_max_age_ms: 172800000
+  monid_endpoints:
+    market_demand: "anyapi/youtube.search"
+    competitor_stats: "anyapi/youtube.channel_videos"
+
+audio:
+  provider: "elevenlabs"
+  voice_id: "ocultos_doc_voice_id"
+  target_lufs: -14.0
+  preview_blocks: 1
+
+visual:
+  engine: "flow_kenburns"
+  worker_script: "workers/blender_scp.py"
+  thumb_script: "workers/thumb_pil.py"
+  flow_script: "workers/flow_playwright.py"
+  vision_max_px: 512
+  enable_fanart_scraper: false
+
+checkpoints:
+  - ideation
+  - script_and_risk
+  - voice_preview
+  - thumbs
+  - stills_preview

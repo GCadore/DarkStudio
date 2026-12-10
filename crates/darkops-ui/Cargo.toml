@@ -1,0 +1,20 @@
+[package]
+name = "darkops-ui"
+version.workspace = true
+edition.workspace = true
+description = "Painel desktop nativo em GPUI consumindo darkops-core diretamente"
+
+[[bin]]
+name = "darkops-ui"
+path = "src/main.rs"
+
+[dependencies]
+darkops-core = { path = "../darkops-core" }
+gpui.workspace = true
+gpui_platform.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
