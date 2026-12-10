@@ -9,7 +9,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-description = "DarkOps — Orquestrador Multi-Canal Determinístico (DAG) em Rust + GPUI"
 
 [workspace.dependencies]
 tokio = { version = "1.42", features = ["full"] }

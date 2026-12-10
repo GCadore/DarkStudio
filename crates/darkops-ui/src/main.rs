@@ -4,7 +4,7 @@ mod views;
 
 use gpui::prelude::*;
 use gpui::{
-    px, size, App, Application, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds,
+    px, size, App, Bounds, Context, Render, TitlebarOptions, Window, WindowBounds,
     WindowOptions,
 };
 use tracing_subscriber::EnvFilter;
@@ -65,7 +65,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_cx| DarkOpsApp::new(dry_run)),
+            move |_window, cx| cx.new(|_cx| DarkOpsApp::new(dry_run)),
         )
         .detach_and_log_err(cx);
 
