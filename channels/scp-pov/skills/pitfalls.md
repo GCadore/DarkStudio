@@ -7,3 +7,4 @@
 - Evitar vocabulário gráfico de sangue, mutilação ou suicídio nos primeiros 60 segundos do roteiro para prevenir desmonetização (ícone amarelo) no YouTube.
 - Manter os blocos de narração com pontuação natural para ElevenLabs, sem marcações de palco entre colchetes ou siglas não pronunciáveis no texto falado.
 - Incluir obrigatoriamente o bloco de atribuição CC BY-SA 3.0 com link da SCP Wiki e autor original em todos os dossiês e metadados finais.
+- Evitar descrições gráficas nos primeiros 30 segundos

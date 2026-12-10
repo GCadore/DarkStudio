@@ -31,7 +31,7 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 thiserror = "2.0"
 dotenvy = "0.15"
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 tempfile = "3.14"
 wiremock = "0.6"
 tower = { version = "0.5", features = ["util"] }
