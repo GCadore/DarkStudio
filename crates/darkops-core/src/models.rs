@@ -11,6 +11,7 @@ use crate::error::AppError;
 pub struct RuntimeConfig {
     pub db_url: String,
     pub channels_dir: PathBuf,
+    pub skills_dir: PathBuf,
     pub jobs_dir: PathBuf,
     pub host: String,
     pub port: u16,
@@ -18,6 +19,8 @@ pub struct RuntimeConfig {
     pub anthropic_base_url: String,
     pub openai_api_key: Option<String>,
     pub openai_base_url: String,
+    pub llm_provider: Option<String>,
+    pub default_model_override: Option<String>,
     pub firecrawl_api_key: Option<String>,
     pub firecrawl_url: String,
     pub monid_api_key: Option<String>,
@@ -38,11 +41,73 @@ impl RuntimeConfig {
                 .filter(|v| !v.is_empty())
         };
 
+        let llm_provider = env_opt("DARKOPS_LLM_PROVIDER");
+        let default_model_override = env_opt("DARKOPS_DEFAULT_MODEL");
+
+        let (resolved_openai_key, resolved_openai_base) = match llm_provider.as_deref() {
+            Some("openrouter") => (
+                env_opt("OPENROUTER_API_KEY").or_else(|| env_opt("OPENAI_API_KEY")),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string()),
+            ),
+            Some("gemini") => (
+                env_opt("GEMINI_API_KEY").or_else(|| env_opt("OPENAI_API_KEY")),
+                env_opt("OPENAI_BASE_URL").unwrap_or_else(|| {
+                    "https://generativelanguage.googleapis.com/v1beta/openai".to_string()
+                }),
+            ),
+            Some("nous") => (
+                env_opt("NOUS_API_KEY").or_else(|| env_opt("OPENAI_API_KEY")),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://inference-api.nousresearch.com/v1".to_string()),
+            ),
+            Some("hermes_server") => (
+                env_opt("HERMES_API_KEY")
+                    .or_else(|| env_opt("OPENAI_API_KEY"))
+                    .or_else(|| Some("local-no-key".to_string())),
+                env_opt("HERMES_SERVER_URL")
+                    .or_else(|| env_opt("OPENAI_BASE_URL"))
+                    .unwrap_or_else(|| "http://127.0.0.1:8642/v1".to_string()),
+            ),
+            Some("groq") => (
+                env_opt("GROQ_API_KEY").or_else(|| env_opt("OPENAI_API_KEY")),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.groq.com/openai/v1".to_string()),
+            ),
+            Some("fireworks") => (
+                env_opt("FIREWORKS_API_KEY").or_else(|| env_opt("OPENAI_API_KEY")),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.fireworks.ai/inference/v1".to_string()),
+            ),
+            Some("deepseek") => (
+                env_opt("DEEPSEEK_API_KEY").or_else(|| env_opt("OPENAI_API_KEY")),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.deepseek.com/v1".to_string()),
+            ),
+            Some("ollama") => (
+                env_opt("OLLAMA_API_KEY")
+                    .or_else(|| env_opt("OPENAI_API_KEY"))
+                    .or_else(|| Some("ollama".to_string())),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "http://127.0.0.1:11434/v1".to_string()),
+            ),
+            _ => (
+                env_opt("OPENAI_API_KEY")
+                    .or_else(|| env_opt("OPENROUTER_API_KEY"))
+                    .or_else(|| env_opt("NOUS_API_KEY")),
+                env_opt("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            ),
+        };
+
         Self {
             db_url: env_opt("DARKOPS_DB_URL")
                 .unwrap_or_else(|| "sqlite://darkops.db?mode=rwc".to_string()),
             channels_dir: PathBuf::from(
                 env_opt("DARKOPS_CHANNELS_DIR").unwrap_or_else(|| "./channels".to_string()),
+            ),
+            skills_dir: PathBuf::from(
+                env_opt("DARKOPS_SKILLS_DIR").unwrap_or_else(|| "./skills".to_string()),
             ),
             jobs_dir: PathBuf::from(
                 env_opt("DARKOPS_JOBS_DIR").unwrap_or_else(|| "./jobs".to_string()),
@@ -54,9 +119,10 @@ impl RuntimeConfig {
             anthropic_api_key: env_opt("ANTHROPIC_API_KEY"),
             anthropic_base_url: env_opt("ANTHROPIC_BASE_URL")
                 .unwrap_or_else(|| "https://api.anthropic.com".to_string()),
-            openai_api_key: env_opt("OPENAI_API_KEY"),
-            openai_base_url: env_opt("OPENAI_BASE_URL")
-                .unwrap_or_else(|| "https://api.openai.com/v1".to_string()),
+            openai_api_key: resolved_openai_key,
+            openai_base_url: resolved_openai_base,
+            llm_provider,
+            default_model_override,
             firecrawl_api_key: env_opt("FIRECRAWL_API_KEY"),
             firecrawl_url: env_opt("FIRECRAWL_URL")
                 .unwrap_or_else(|| "http://localhost:3002/v2/scrape".to_string()),
@@ -313,11 +379,14 @@ pub struct JobRow {
     pub id: String,
     pub channel_slug: String,
     pub topic: String,
+    pub brief: Option<String>,
     pub source_url: Option<String>,
     pub status: String,
     pub discard_reason: Option<String>,
     pub work_dir: String,
     pub total_cost_usd: f64,
+    pub context_cleared: i64,
+    pub context_cleared_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -380,13 +449,70 @@ pub struct StageCostSummary {
 pub struct ChannelOverview {
     pub slug: String,
     pub name: String,
+    pub description: Option<String>,
     pub config_path: String,
     pub daily_budget_usd: f64,
     pub daily_spent_usd: f64,
     pub active: bool,
+    pub agent_count: usize,
+    pub default_model: Option<String>,
     pub visual_engine: Option<String>,
     pub max_job_cost_usd: Option<f64>,
     pub monid_wallet_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BusFileEntry {
+    pub filename: String,
+    pub path: String,
+    pub from_agent: Option<String>,
+    pub to_agents: Vec<String>,
+    pub skills_used: Vec<String>,
+    pub bytes: u64,
+    pub updated_at: Option<String>,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffLogEntry {
+    pub timestamp: String,
+    pub event: String,
+    pub from_agent: String,
+    pub to_agents: Vec<String>,
+    pub filename: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearedAgentRecord {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub session_id_invalidated: String,
+    pub messages_cleared: usize,
+    pub temp_session_file_removed: bool,
+    pub remote_session_reset: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CycleContextCleanupReport {
+    pub cycle_id: String,
+    pub channel_slug: String,
+    pub reason: String,
+    pub cleared_at: String,
+    pub agents_cleared: Vec<ClearedAgentRecord>,
+    pub remaining_active_contexts: usize,
+    pub remaining_session_files: usize,
+    pub all_contexts_clean: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveAgentContextSummary {
+    pub agent_id: String,
+    pub session_id: String,
+    pub messages_count: usize,
+    pub loaded_skills: Vec<String>,
+    pub loaded_files: Vec<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,6 +521,10 @@ pub struct JobDetailResponse {
     pub stages: Vec<JobStageRow>,
     pub cost_breakdown: Vec<StageCostSummary>,
     pub artifacts: Vec<ArtifactSummary>,
+    pub bus_files: Vec<BusFileEntry>,
+    pub handoff_log: Vec<HandoffLogEntry>,
+    pub active_contexts: Vec<ActiveAgentContextSummary>,
+    pub context_cleanup: Option<CycleContextCleanupReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,8 +538,10 @@ pub struct ArtifactSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateJobRequest {
     pub channel_slug: String,
-    /// Optional topic; if omitted or empty, runs in discovery mode starting at `ideation`.
+    /// Optional topic; if omitted or empty, uses a generic cycle brief or discovery mode.
     pub topic: Option<String>,
+    /// Optional detailed brief/instructions written to `bus/00_brief.md`.
+    pub brief: Option<String>,
     pub source_url: Option<String>,
     /// If true, starts executing immediately in background. Defaults to true.
     pub auto_run: Option<bool>,
@@ -519,6 +651,22 @@ pub enum PipelineEvent {
         stage: String,
         worker: String,
         message: String,
+        timestamp: DateTime<Utc>,
+    },
+    FileHandoff {
+        job_id: String,
+        channel_slug: String,
+        from_agent: String,
+        to_agents: Vec<String>,
+        filename: String,
+        bytes: u64,
+        timestamp: DateTime<Utc>,
+    },
+    CycleContextCleared {
+        job_id: String,
+        channel_slug: String,
+        cleared_agents: Vec<String>,
+        reason: String,
         timestamp: DateTime<Utc>,
     },
 }

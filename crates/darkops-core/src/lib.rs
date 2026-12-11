@@ -4,5 +4,8 @@ pub mod config;
 pub mod db;
 pub mod engine;
 pub mod error;
+pub mod hermes;
 pub mod models;
+pub mod providers;
+pub mod tools;
 pub mod workers;

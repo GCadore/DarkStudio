@@ -21,6 +21,8 @@ pub struct LlmRequest {
     pub images: Vec<VisionImage>,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub struct LlmClient {
     anthropic_base_url: String,
     openai_api_key: Option<String>,
     openai_base_url: String,
+    forced_provider: Option<String>,
+    model_override: Option<String>,
 }
 
 impl LlmClient {
@@ -61,16 +65,65 @@ impl LlmClient {
             anthropic_base_url: anthropic_base_url.trim().trim_end_matches('/').to_string(),
             openai_api_key: normalize_opt(openai_api_key),
             openai_base_url: openai_base_url.trim().trim_end_matches('/').to_string(),
+            forced_provider: None,
+            model_override: None,
         }
     }
 
+    pub fn with_provider_routing(
+        mut self,
+        forced_provider: Option<String>,
+        model_override: Option<String>,
+    ) -> Self {
+        self.forced_provider = normalize_opt(forced_provider);
+        self.model_override = normalize_opt(model_override);
+        self
+    }
+
+    fn is_local_openai_url(&self) -> bool {
+        self.openai_base_url.contains("127.0.0.1") || self.openai_base_url.contains("localhost")
+    }
+
     pub fn is_configured(&self) -> bool {
-        self.anthropic_api_key.is_some() || self.openai_api_key.is_some()
+        self.anthropic_api_key.is_some()
+            || self.openai_api_key.is_some()
+            || matches!(
+                self.forced_provider.as_deref(),
+                Some("ollama" | "hermes_server")
+            )
     }
 
     /// Execute a completion request with Zero Tool Bloat (never sends `tools`).
     pub async fn complete(&self, req: &LlmRequest) -> Result<LlmResponse> {
-        let model_lower = req.model.trim().to_lowercase();
+        let mut effective_req = req.clone();
+        if let Some(ref override_model) = self.model_override {
+            if effective_req.model.trim().is_empty()
+                || matches!(
+                    self.forced_provider.as_deref(),
+                    Some("ollama" | "hermes_server")
+                )
+            {
+                effective_req.model = override_model.clone();
+            }
+        }
+
+        let force_openai_compat = matches!(
+            self.forced_provider.as_deref(),
+            Some(
+                "openai"
+                    | "openrouter"
+                    | "gemini"
+                    | "nous"
+                    | "hermes_server"
+                    | "groq"
+                    | "fireworks"
+                    | "deepseek"
+                    | "ollama"
+                    | "openai_compat"
+            )
+        );
+
+        let model_lower = effective_req.model.trim().to_lowercase();
         let is_claude = model_lower.starts_with("claude");
         let is_clearly_openai = model_lower.starts_with("gpt-")
             || model_lower.starts_with("o1")
@@ -79,16 +132,20 @@ impl LlmClient {
             || model_lower.starts_with("chatgpt-")
             || model_lower.starts_with("openai/");
 
-        let use_anthropic = if is_claude {
+        let use_anthropic = if force_openai_compat {
+            false
+        } else if self.forced_provider.as_deref() == Some("anthropic") {
+            true
+        } else if is_claude {
             self.anthropic_api_key.is_some() || self.openai_api_key.is_none()
         } else {
             self.anthropic_api_key.is_some() && !is_clearly_openai
         };
 
         if use_anthropic {
-            self.complete_anthropic(req).await
+            self.complete_anthropic(&effective_req).await
         } else {
-            self.complete_openai(req).await
+            self.complete_openai(&effective_req).await
         }
     }
 
@@ -208,9 +265,16 @@ impl LlmClient {
     }
 
     async fn complete_openai(&self, req: &LlmRequest) -> Result<LlmResponse> {
-        let api_key = self.openai_api_key.as_deref().ok_or_else(|| {
-            AppError::Config("OPENAI_API_KEY não configurada".to_string())
-        })?;
+        let fallback_local = self.is_local_openai_url();
+        let api_key = match self.openai_api_key.as_deref() {
+            Some(k) => k,
+            None if fallback_local => "local-no-key",
+            None => {
+                return Err(AppError::Config(
+                    "Chave de API do provedor OpenAI-compatível não configurada".to_string(),
+                ))
+            }
+        };
 
         let url = format!("{}/chat/completions", self.openai_base_url);
 
@@ -253,15 +317,19 @@ impl LlmClient {
         if let Some(temp) = req.temperature {
             body.insert("temperature".to_string(), json!(temp));
         }
+        if let Some(sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            body.insert("user".to_string(), json!(sid));
+        }
         body.insert("messages".to_string(), Value::Array(messages));
 
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(api_key)
-            .json(&Value::Object(body))
-            .send()
-            .await?;
+        let mut http_req = self.http.post(&url).bearer_auth(api_key);
+        if self.is_local_openai_url() {
+            if let Some(sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                http_req = http_req.header("x-session-id", sid);
+            }
+        }
+
+        let resp = http_req.json(&Value::Object(body)).send().await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -447,6 +515,7 @@ mod tests {
                 }],
                 max_tokens: 1024,
                 temperature: Some(0.3),
+                session_id: None,
             })
             .await
             .expect("Anthropic completion should succeed");
@@ -538,6 +607,7 @@ mod tests {
                 }],
                 max_tokens: 512,
                 temperature: None,
+                session_id: None,
             })
             .await
             .expect("OpenAI completion should succeed");

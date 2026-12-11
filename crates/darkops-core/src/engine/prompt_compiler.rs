@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use crate::config::ChannelConfig;
+use crate::config::{AgentDefinition, ChannelConfig, SkillDefinition};
 use crate::db::TopicHistoryEntry;
+use crate::engine::file_bus::BusInputFile;
 use crate::error::Result;
 
 /// Compiled prompt split into an immutable cacheable prefix (Anthropic `cache_control: ephemeral`)
@@ -103,6 +104,115 @@ pub fn compile_stage_prompt(
     Ok(CompiledPrompt {
         system_cached_prefix,
         user_message,
+    })
+}
+
+/// Compila o prompt isolado de um agente customizado:
+/// - Bloco 1 (`system_cached_prefix`): Identidade + Instruções + **apenas** as skills permitidas (`allowed_skills`) + regras do canal (`pitfalls.md`) se habilitado.
+/// - Bloco 2 (`user_message`): Canal/Idioma + histórico recente (opcional) + arquivos lidos exclusivamente do barramento `bus/` + nota de ajuste (opcional).
+pub fn compile_agent_prompt(
+    channel: &ChannelConfig,
+    agent: &AgentDefinition,
+    allowed_skills: &[(SkillDefinition, String)],
+    input_files: &[BusInputFile],
+    topic_history: Option<&[TopicHistoryEntry]>,
+    retry_note: Option<&str>,
+) -> Result<CompiledPrompt> {
+    let mut sys_parts: Vec<String> = Vec::new();
+
+    let mut header = format!(
+        "Você é o agente '{}' (id: `{}`).\nCanal: {} (`{}`) • Idioma padrão: {}.",
+        agent.name, agent.id, channel.name, channel.slug, channel.language
+    );
+    if !agent.role.trim().is_empty() {
+        header.push_str(&format!("\nPapel: {}", agent.role.trim()));
+    }
+    if !agent.instructions.trim().is_empty() {
+        header.push_str(&format!("\n\n## Instruções do Agente\n{}", agent.instructions.trim()));
+    }
+    sys_parts.push(header);
+
+    if !allowed_skills.is_empty() {
+        let mut skills_section = String::from("## Skills Permitidas (Acesso Autorizado)");
+        for (def, body) in allowed_skills {
+            skills_section.push_str(&format!(
+                "\n\n### Skill: {} (`{}`)\n{}",
+                def.name,
+                def.id,
+                body.trim()
+            ));
+        }
+        sys_parts.push(skills_section);
+    }
+
+    if agent.include_channel_rules {
+        let pitfalls_raw = channel.load_pitfalls().unwrap_or_default();
+        let pitfalls = pitfalls_raw.trim();
+        if !pitfalls.is_empty() {
+            sys_parts.push(format!("## Regras Permanentes do Canal\n\n{pitfalls}"));
+        }
+    }
+
+    let system_cached_prefix = sys_parts.join("\n\n---\n\n");
+
+    let mut user_sections: Vec<String> = Vec::new();
+
+    if let Some(history) = topic_history {
+        if !history.is_empty() {
+            let mut lines = Vec::with_capacity(history.len() + 1);
+            lines.push("## Histórico Recente do Canal (Evitar Repetição)".to_string());
+            for entry in history {
+                let topic = entry.topic.trim();
+                if topic.is_empty() {
+                    continue;
+                }
+                match entry
+                    .discard_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    Some(reason) => lines.push(format!("- [{}] {} (descartado: {})", entry.status, topic, reason)),
+                    None => lines.push(format!("- [{}] {}", entry.status, topic)),
+                }
+            }
+            if lines.len() > 1 {
+                user_sections.push(lines.join("\n"));
+            }
+        }
+    }
+
+    if !input_files.is_empty() {
+        let mut files_block = String::from("## Arquivos Recebidos (Barramento bus/)");
+        for f in input_files {
+            let origin = f.from_agent.as_deref().unwrap_or("origem");
+            files_block.push_str(&format!(
+                "\n\n### Arquivo: `{}` (de: `{}`)\n\n{}",
+                f.filename,
+                origin,
+                f.content.trim()
+            ));
+        }
+        user_sections.push(files_block);
+    }
+
+    if let Some(extra) = retry_note.map(str::trim).filter(|s| !s.is_empty()) {
+        user_sections.push(format!("## Ajustes Solicitados para Reexecução\n\n{extra}"));
+    }
+
+    let handoff_hint = if agent.handoff_to.is_empty() {
+        "entrega final do ciclo".to_string()
+    } else {
+        format!("próximo(s) agente(s): {}", agent.handoff_to.join(", "))
+    };
+    user_sections.push(format!(
+        "## Tarefa Atual\nGere o conteúdo completo que será gravado no arquivo `{}` ({handoff_hint}). Responda apenas com o conteúdo final do arquivo.",
+        agent.output_file
+    ));
+
+    Ok(CompiledPrompt {
+        system_cached_prefix,
+        user_message: user_sections.join("\n\n---\n\n"),
     })
 }
 
@@ -214,51 +324,87 @@ fn split_narration_blocks(script_text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        AudioConfig, ChannelModels, IngestionConfig, MonidEndpoints, VisualConfig,
-    };
     use tempfile::TempDir;
 
     fn test_channel(dir: &std::path::Path) -> ChannelConfig {
         ChannelConfig {
-            slug: "scp-pov".into(),
-            name: "POV SCP".into(),
+            slug: "canal-teste".into(),
+            name: "Canal Teste".into(),
+            description: "Canal genérico".into(),
+            language: "pt-BR".into(),
             drive_dir: "/tmp/drive".into(),
-            license_type: "CC BY-SA 3.0".into(),
+            license_type: "Original".into(),
             wpm_target: 145,
             max_job_cost_usd: 4.5,
             daily_budget_usd: 15.0,
-            models: ChannelModels {
-                ideation: "claude-sonnet-4-6".into(),
-                dossier: "claude-sonnet-4-6".into(),
-                script: "claude-opus-4-6".into(),
-                risk_check: "claude-haiku-4-5".into(),
-                vision_filter: "claude-haiku-4-5".into(),
-                metadata: "claude-haiku-4-5".into(),
-                learning: "claude-haiku-4-5".into(),
-            },
-            ingestion: IngestionConfig {
-                firecrawl_url: "http://localhost:3002/v2/scrape".into(),
-                firecrawl_max_age_ms: 172_800_000,
-                monid_endpoints: MonidEndpoints::default(),
-            },
-            audio: AudioConfig {
-                provider: "elevenlabs".into(),
-                voice_id: "voice_1".into(),
-                target_lufs: -14.0,
-                preview_blocks: 1,
-            },
-            visual: VisualConfig {
-                engine: "blender_hyperframes".into(),
-                worker_script: "workers/blender_scp.py".into(),
-                thumb_script: "workers/thumb_pil.py".into(),
-                flow_script: "workers/flow_playwright.py".into(),
-                vision_max_px: 512,
-                enable_fanart_scraper: true,
-            },
-            checkpoints: vec!["ideation".into(), "script_and_risk".into()],
+            default_model: Some("claude-sonnet-4-6".into()),
+            models: Default::default(),
+            ingestion: Default::default(),
+            audio: Default::default(),
+            visual: Default::default(),
+            checkpoints: Vec::new(),
             base_dir: dir.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn compile_agent_prompt_includes_only_allowed_skills_and_input_files() {
+        let tmp = TempDir::new().unwrap();
+        let skills_dir = tmp.path().join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("pitfalls.md"),
+            "- Manter clareza e objetividade.\n",
+        )
+        .unwrap();
+
+        let cfg = test_channel(tmp.path());
+        let agent = AgentDefinition {
+            id: "roteirista".into(),
+            name: "Roteirista".into(),
+            role: "Escreve o roteiro".into(),
+            kind: crate::config::AgentKind::Llm,
+            enabled: true,
+            order: 1,
+            depends_on: vec![],
+            instructions: "Escreva em blocos curtos.".into(),
+            allowed_skills: vec!["global:roteiro".into()],
+            model: None,
+            max_tokens: 2048,
+            temperature: Some(0.6),
+            input_files: vec!["00_brief.md".into()],
+            output_file: "02_roteiro.md".into(),
+            handoff_to: vec![],
+            requires_approval: true,
+            include_channel_rules: true,
+        };
+        let allowed = vec![(
+            SkillDefinition {
+                id: "global:roteiro".into(),
+                slug: "roteiro".into(),
+                name: "Roteiro".into(),
+                scope: crate::config::SkillScope::Global,
+                category: "roteiro".into(),
+                description: "Guia".into(),
+                path: tmp.path().join("roteiro.md"),
+            },
+            "Abra direto no conflito.".into(),
+        )];
+        let inputs = vec![BusInputFile {
+            filename: "00_brief.md".into(),
+            from_agent: Some("usuario".into()),
+            content: "Tema: Energia Solar".into(),
+            path: tmp.path().join("00_brief.md"),
+        }];
+
+        let compiled =
+            compile_agent_prompt(&cfg, &agent, &allowed, &inputs, None, None).unwrap();
+        assert!(compiled.system_cached_prefix.contains("Abra direto no conflito."));
+        assert!(compiled
+            .system_cached_prefix
+            .contains("Manter clareza e objetividade."));
+        assert!(compiled.user_message.contains("Tema: Energia Solar"));
+        assert!(compiled.user_message.contains("02_roteiro.md"));
     }
 
     #[test]
@@ -281,13 +427,13 @@ mod tests {
         let history_a = vec![
             TopicHistoryEntry {
                 id: "job_1".into(),
-                topic: "SCP-173".into(),
+                topic: "Energia Eólica".into(),
                 status: "completed".into(),
                 discard_reason: None,
             },
             TopicHistoryEntry {
                 id: "job_2".into(),
-                topic: "SCP-096".into(),
+                topic: "Baterias de Estado Sólido".into(),
                 status: "discarded".into(),
                 discard_reason: Some("muito saturado".into()),
             },
@@ -298,7 +444,7 @@ mod tests {
             "script",
             Some(&history_a),
             Some("Dossiê A"),
-            Some("Mais suspense no início"),
+            Some("Mais foco prático no início"),
         )
         .unwrap();
 
@@ -312,9 +458,12 @@ mod tests {
         );
 
         // Block 2 contains history (with discard reason), artifact, and extra instructions in order
-        let idx_hist = p1.user_message.find("SCP-096 (descartado: muito saturado)").unwrap();
+        let idx_hist = p1
+            .user_message
+            .find("Baterias de Estado Sólido (descartado: muito saturado)")
+            .unwrap();
         let idx_art = p1.user_message.find("Dossiê A").unwrap();
-        let idx_extra = p1.user_message.find("Mais suspense no início").unwrap();
+        let idx_extra = p1.user_message.find("Mais foco prático no início").unwrap();
         assert!(idx_hist < idx_art && idx_art < idx_extra);
     }
 
@@ -334,19 +483,19 @@ mod tests {
     fn deterministic_word_count_wpm_and_scene_splitting() {
         let script = r#"
 [CENA 01 - Abertura]
-Você acorda em uma sala fria e silenciosa da Fundação.
-[SFX: porta metálica]
-As luzes piscam lentamente acima da sua cabeça.
+Você abre o painel de controle da estação de energia limpa.
+[SFX: clique metálico]
+Os indicadores acendem lentamente em sequência verde na tela.
 
-[CENA 02 - Encontro]
-Algo se move no corredor escuro quando você pisca.
+[CENA 02 - Desenvolvimento]
+Um novo ciclo de armazenamento começa imediatamente após o teste.
 "#;
         let metrics = count_script_metrics(script, 145);
         assert_eq!(metrics.blocks.len(), 2);
-        // 10 + 8 + 9 = 27 spoken words
-        assert_eq!(metrics.word_count, 27);
+        // 11 + 9 + 10 = 30 spoken words
+        assert_eq!(metrics.word_count, 30);
         assert_eq!(metrics.wpm_target, 145);
-        let expected_secs = (27.0 / 145.0) * 60.0;
+        let expected_secs = (30.0 / 145.0) * 60.0;
         assert!((metrics.estimated_duration_secs - expected_secs).abs() < 1e-6);
     }
 

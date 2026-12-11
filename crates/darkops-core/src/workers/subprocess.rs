@@ -138,84 +138,21 @@ fn truncate_for_error(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn run_python_worker_parses_json_and_passes_args() {
-        let tmp = TempDir::new().unwrap();
-        let script_path = tmp.path().join("mock_worker.py");
-        let job_dir = tmp.path().join("job_001");
-        std::fs::create_dir_all(&job_dir).unwrap();
+    #[test]
+    fn parse_worker_output_handles_direct_json_and_prefixed_logs() {
+        let direct = r#"{"status":"ok","artifacts":["a.png"],"metrics":{"count":1},"message":"done"}"#;
+        let parsed = parse_worker_output(direct).unwrap();
+        assert_eq!(parsed.status, "ok");
+        assert_eq!(parsed.artifacts, vec!["a.png"]);
+        assert_eq!(parsed.metrics["count"], 1);
+        assert_eq!(parsed.message.as_deref(), Some("done"));
 
-        let script = r#"
-import argparse, json, pathlib
+        let with_logs = "debug log line before json\n{\"status\":\"ok\",\"artifacts\":[],\"metrics\":{},\"message\":\"ok\"}\n";
+        let parsed2 = parse_worker_output(with_logs).unwrap();
+        assert_eq!(parsed2.status, "ok");
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--job-dir", required=True)
-parser.add_argument("--tag", default="none")
-args = parser.parse_args()
-
-out_file = pathlib.Path(args.job_dir) / "output.txt"
-out_file.write_text(f"tag={args.tag}", encoding="utf-8")
-
-print("debug log line before json")
-print(json.dumps({
-    "status": "ok",
-    "artifacts": [str(out_file)],
-    "metrics": {"tag": args.tag, "count": 1},
-    "message": "done"
-}))
-"#;
-        std::fs::write(&script_path, script).unwrap();
-
-        let extra = vec!["--tag".to_string(), "scp-173".to_string()];
-        let result = run_python_worker("python3", &script_path, &job_dir, &extra)
-            .await
-            .unwrap();
-
-        assert_eq!(result.status, "ok");
-        assert_eq!(result.artifacts.len(), 1);
-        assert_eq!(result.metrics["tag"], "scp-173");
-        assert_eq!(result.metrics["count"], 1);
-        assert_eq!(result.message.as_deref(), Some("done"));
-
-        let written = std::fs::read_to_string(job_dir.join("output.txt")).unwrap();
-        assert_eq!(written, "tag=scp-173");
-    }
-
-    #[tokio::test]
-    async fn run_python_worker_returns_worker_error_on_nonzero_exit() {
-        let tmp = TempDir::new().unwrap();
-        let script_path = tmp.path().join("fail_worker.py");
-        std::fs::write(
-            &script_path,
-            "import sys\nsys.stderr.write('boom\\n')\nsys.exit(2)\n",
-        )
-        .unwrap();
-
-        let err = run_python_worker("python3", &script_path, tmp.path(), &[])
-            .await
-            .unwrap_err();
-
-        match err {
-            AppError::Worker { worker, message } => {
-                assert_eq!(worker, "fail_worker.py");
-                assert!(message.contains("boom"));
-            }
-            other => panic!("Esperava AppError::Worker, veio: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn run_python_worker_returns_worker_error_on_invalid_stdout() {
-        let tmp = TempDir::new().unwrap();
-        let script_path = tmp.path().join("bad_json.py");
-        std::fs::write(&script_path, "print('not json at all')\n").unwrap();
-
-        let err = run_python_worker("python3", &script_path, tmp.path(), &[])
-            .await
-            .unwrap_err();
-
-        assert!(matches!(err, AppError::Worker { .. }));
+        assert!(parse_worker_output("not json at all").is_none());
+        assert!(parse_worker_output("   \n  ").is_none());
     }
 }

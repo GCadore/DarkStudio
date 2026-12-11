@@ -5,6 +5,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
+use crate::tools::{resolve_ffmpeg_bin, resolve_ffprobe_bin};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LoudnessMeasurement {
@@ -98,7 +99,7 @@ pub async fn normalize_loudnorm_two_pass(
         "Executando FFmpeg loudnorm Pass 1 (medição)"
     );
 
-    let pass1_out = Command::new("ffmpeg")
+    let pass1_out = Command::new(resolve_ffmpeg_bin())
         .arg("-hide_banner")
         .arg("-y")
         .arg("-i")
@@ -145,7 +146,7 @@ pub async fn normalize_loudnorm_two_pass(
         "Executando FFmpeg loudnorm Pass 2 (normalização linear)"
     );
 
-    let pass2_out = Command::new("ffmpeg")
+    let pass2_out = Command::new(resolve_ffmpeg_bin())
         .arg("-hide_banner")
         .arg("-y")
         .arg("-i")
@@ -179,7 +180,7 @@ pub async fn normalize_loudnorm_two_pass(
 
 /// Probe audio duration, sample rate, and channel count using `ffprobe`.
 pub async fn probe_audio(input: &Path) -> Result<AudioProbeInfo> {
-    let out = Command::new("ffprobe")
+    let out = Command::new(resolve_ffprobe_bin())
         .arg("-v")
         .arg("quiet")
         .arg("-print_format")
@@ -285,7 +286,7 @@ pub async fn concat_audio_files(inputs: &[PathBuf], output: &Path) -> Result<()>
     tokio::fs::write(&list_path, &list_content).await?;
 
     // Attempt 1: lossless stream copy
-    let copy_res = Command::new("ffmpeg")
+    let copy_res = Command::new(resolve_ffmpeg_bin())
         .arg("-hide_banner")
         .arg("-y")
         .arg("-f")
@@ -310,7 +311,7 @@ pub async fn concat_audio_files(inputs: &[PathBuf], output: &Path) -> Result<()>
                 "FFmpeg concat -c copy falhou; tentando re-encode de fallback"
             );
 
-            let mut cmd = Command::new("ffmpeg");
+            let mut cmd = Command::new(resolve_ffmpeg_bin());
             cmd.arg("-hide_banner")
                 .arg("-y")
                 .arg("-f")
@@ -370,7 +371,7 @@ pub async fn concat_audio_files(inputs: &[PathBuf], output: &Path) -> Result<()>
 pub async fn mux_video_and_audio(video: &Path, audio: &Path, output: &Path) -> Result<()> {
     ensure_parent_dir(output).await?;
 
-    let out = Command::new("ffmpeg")
+    let out = Command::new(resolve_ffmpeg_bin())
         .arg("-hide_banner")
         .arg("-y")
         .arg("-i")

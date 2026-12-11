@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tempfile::TempDir;
@@ -6,10 +5,11 @@ use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 use darkops_core::clients::Clients;
+use darkops_core::config::{CreateChannelInput, SkillScope};
 use darkops_core::db::Database;
 use darkops_core::engine::PipelineRunner;
 use darkops_core::models::{
-    ApproveStageRequest, CreateJobRequest, NewUsageEntry, PipelineEvent, RuntimeConfig, StageId,
+    ApproveStageRequest, CreateJobRequest, NewUsageEntry, PipelineEvent, RuntimeConfig,
 };
 
 async fn build_wal_runner() -> (Arc<PipelineRunner>, TempDir) {
@@ -19,8 +19,12 @@ async fn build_wal_runner() -> (Arc<PipelineRunner>, TempDir) {
 
     let mut runtime = RuntimeConfig::from_env();
     runtime.db_url = db_url.clone();
-    runtime.channels_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../channels");
+    runtime.channels_dir = tmp.path().join("channels");
+    runtime.skills_dir = tmp.path().join("skills");
     runtime.jobs_dir = tmp.path().join("jobs");
+    std::fs::create_dir_all(&runtime.channels_dir).unwrap();
+    std::fs::create_dir_all(&runtime.skills_dir).unwrap();
+    std::fs::create_dir_all(&runtime.jobs_dir).unwrap();
 
     let db = Database::connect(&db_url)
         .await
@@ -29,75 +33,88 @@ async fn build_wal_runner() -> (Arc<PipelineRunner>, TempDir) {
     let (tx, _) = broadcast::channel::<PipelineEvent>(256);
 
     let runner = Arc::new(PipelineRunner::new(db, runtime, clients, tx).with_dry_run(true));
+
+    runner
+        .save_skill(
+            &SkillScope::Global,
+            "pesquisa-estruturada",
+            "Pesquisa Estruturada",
+            "pesquisa",
+            "Organiza pesquisa",
+            "Resuma fatos principais.",
+        )
+        .unwrap();
+    runner
+        .save_skill(
+            &SkillScope::Global,
+            "roteiro-alta-retencao",
+            "Roteiro Alta Retenção",
+            "roteiro",
+            "Estrutura roteiro",
+            "Escreva em cenas curtas.",
+        )
+        .unwrap();
+    runner
+        .save_skill(
+            &SkillScope::Global,
+            "seo-youtube",
+            "SEO YouTube",
+            "seo",
+            "Metadados",
+            "Gere títulos e tags.",
+        )
+        .unwrap();
+
+    for (slug, name, budget) in [
+        ("canal-financas", "Finanças Simples", 15.0),
+        ("canal-historia", "História em 10 Min", 12.0),
+        ("canal-tecnologia", "Tecnologia Prática", 10.0),
+    ] {
+        runner
+            .create_channel(CreateChannelInput {
+                name: name.to_string(),
+                slug: Some(slug.to_string()),
+                description: Some(format!("Canal genérico {name}")),
+                language: Some("pt-BR".to_string()),
+                daily_budget_usd: Some(budget),
+                max_job_cost_usd: Some(5.0),
+                default_model: Some("claude-sonnet-4-6".to_string()),
+            })
+            .await
+            .expect("create generic channel");
+    }
+
     (runner, tmp)
 }
 
 #[tokio::test]
-async fn multi_channel_concurrent_wal_execution_completes_all_three_channels() {
+async fn multi_channel_concurrent_wal_execution_completes_all_channels_and_clears_contexts() {
     let (runner, _tmp) = build_wal_runner().await;
 
-    // 1. Sync all 3 workspace channels and verify discovery + SQLite persistence
-    let synced = runner.sync_channels().await.expect("sync workspace channels");
-    assert_eq!(synced.len(), 3, "expected 3 channels in workspace channels/");
+    let synced = runner.sync_channels().await.expect("sync channels");
+    assert_eq!(synced.len(), 3);
 
-    let mut slugs: Vec<String> = synced.iter().map(|c| c.slug.clone()).collect();
-    slugs.sort();
-    assert_eq!(
-        slugs,
-        vec![
-            "arquivos-ocultos".to_string(),
-            "backrooms-files".to_string(),
-            "scp-pov".to_string(),
-        ]
-    );
-
-    let db_channels = runner
-        .db()
-        .list_channels()
-        .await
-        .expect("list synced channels from SQLite");
-    assert_eq!(db_channels.len(), 3);
-
-    // 2. Spawn 3 concurrent jobs (1 per channel) in a JoinSet on the shared WAL DB
     let jobs_spec = [
-        (
-            "scp-pov",
-            "SCP-087: A Escadaria",
-            Some("https://scp-wiki.wikidot.com/scp-087"),
-        ),
-        (
-            "backrooms-files",
-            "Nível 0: O Saguão Interminável",
-            Some("https://backrooms-wiki.wikidot.com/level-0"),
-        ),
-        (
-            "arquivos-ocultos",
-            "O Mistério do Farol de Flannan (1900)",
-            Some("https://pt.wikipedia.org/wiki/Ilhas_Flannan"),
-        ),
+        ("canal-financas", "Como funciona o Tesouro Direto"),
+        ("canal-historia", "A invenção da imprensa de Gutenberg"),
+        ("canal-tecnologia", "O que é WebAssembly na prática"),
     ];
 
-    let checkpoints = [
-        StageId::ScriptAndRisk,
-        StageId::VoicePreview,
-        StageId::Thumbs,
-        StageId::StillsPreview,
-        StageId::Publish,
-    ];
-
+    let checkpoints = ["roteirista", "seo_empacotamento"];
     let mut join_set = JoinSet::new();
-    for (channel_slug, topic, source_url) in jobs_spec {
+
+    for (channel_slug, topic) in jobs_spec {
         let runner = Arc::clone(&runner);
         let channel_slug = channel_slug.to_string();
         let topic = topic.to_string();
-        let source_url = source_url.map(ToString::to_string);
 
         join_set.spawn(async move {
             let job = runner
                 .create_job(CreateJobRequest {
                     channel_slug: channel_slug.clone(),
-                    topic: Some(topic),
-                    source_url,
+                    topic: Some(topic.clone()),
+                    brief: Some(format!("Produzir vídeo didático sobre {topic}.")),
+                    source_url: None,
                     auto_run: Some(false),
                 })
                 .await
@@ -105,59 +122,60 @@ async fn multi_channel_concurrent_wal_execution_completes_all_three_channels() {
 
             let mut current = runner.run_job(&job.id).await.expect("initial run_job");
 
-            for stage in checkpoints {
+            for agent_id in checkpoints {
                 if current.status == "completed" {
                     break;
                 }
-
                 let stage_row = runner
                     .db()
-                    .get_job_stage(&job.id, stage)
+                    .get_job_stage(&job.id, agent_id)
                     .await
-                    .expect("fetch stage row");
+                    .expect("fetch agent stage row");
 
                 if stage_row.status == "waiting_approval" {
                     current = runner
                         .approve_stage(
                             &job.id,
-                            stage,
+                            agent_id,
                             ApproveStageRequest {
-                                selection: Some(serde_json::json!("approved_in_concurrent_test")),
+                                selection: Some(serde_json::json!("approved")),
                                 auto_continue: Some(true),
                                 ..Default::default()
                             },
                         )
                         .await
-                        .expect("approve checkpoint stage");
+                        .expect("approve checkpoint");
                 }
             }
 
-            let stages = runner
-                .db()
-                .list_job_stages(&job.id)
-                .await
-                .expect("list final stages");
-
-            (channel_slug, current, stages)
+            let detail = runner.get_job_detail(&job.id).await.expect("get detail");
+            (channel_slug, current, detail)
         });
     }
 
     let mut completed_channels = Vec::new();
     while let Some(res) = join_set.join_next().await {
-        let (channel_slug, final_job, stages) = res.expect("concurrent task should not panic");
+        let (channel_slug, final_job, detail) = res.expect("concurrent task should not panic");
         assert_eq!(
             final_job.status, "completed",
             "job for channel '{}' did not complete (status={})",
             channel_slug, final_job.status
         );
-        assert_eq!(stages.len(), StageId::ALL.len());
-        for st in &stages {
-            assert_eq!(
-                st.status, "approved",
-                "stage '{}' for channel '{}' should be approved, got '{}'",
-                st.stage, channel_slug, st.status
-            );
-        }
+        assert_eq!(
+            final_job.context_cleared, 1,
+            "context for channel '{}' should be cleared after completion",
+            channel_slug
+        );
+        assert!(
+            detail
+                .context_cleanup
+                .as_ref()
+                .map(|c| c.all_contexts_clean)
+                .unwrap_or(false),
+            "cleanup audit must confirm clean context for '{}'",
+            channel_slug
+        );
+        assert_eq!(detail.bus_files.len(), 5);
         completed_channels.push(channel_slug);
     }
 
@@ -165,9 +183,9 @@ async fn multi_channel_concurrent_wal_execution_completes_all_three_channels() {
     assert_eq!(
         completed_channels,
         vec![
-            "arquivos-ocultos".to_string(),
-            "backrooms-files".to_string(),
-            "scp-pov".to_string(),
+            "canal-financas".to_string(),
+            "canal-historia".to_string(),
+            "canal-tecnologia".to_string(),
         ]
     );
 }
@@ -176,28 +194,26 @@ async fn multi_channel_concurrent_wal_execution_completes_all_three_channels() {
 async fn per_channel_budget_isolation_prevents_cross_channel_circuit_breaker() {
     let (runner, _tmp) = build_wal_runner().await;
 
-    let synced = runner.sync_channels().await.expect("sync workspace channels");
-    assert_eq!(synced.len(), 3);
-
-    // 1. Seed a job on `scp-pov` and record usage exceeding its $15.0 daily_budget_usd
+    // 1. Seed a job on `canal-financas` and record usage exceeding its $15.0 daily_budget_usd
     let seed_job = runner
         .create_job(CreateJobRequest {
-            channel_slug: "scp-pov".to_string(),
-            topic: Some("SCP-173: Seed Budget Burn".to_string()),
+            channel_slug: "canal-financas".to_string(),
+            topic: Some("Juros compostos".to_string()),
+            brief: None,
             source_url: None,
             auto_run: Some(false),
         })
         .await
-        .expect("create seed job for scp-pov");
+        .expect("create seed job");
 
     runner
         .db()
         .record_usage(&NewUsageEntry {
             job_id: seed_job.id.clone(),
-            channel_slug: "scp-pov".to_string(),
-            stage: StageId::ScriptAndRisk.as_str().to_string(),
+            channel_slug: "canal-financas".to_string(),
+            stage: "pesquisador".to_string(),
             provider: "anthropic".to_string(),
-            model_or_endpoint: "claude-opus-4-6".to_string(),
+            model_or_endpoint: "claude-sonnet-4-6".to_string(),
             input_tokens: 50_000,
             cached_tokens: 0,
             output_tokens: 20_000,
@@ -205,108 +221,65 @@ async fn per_channel_budget_isolation_prevents_cross_channel_circuit_breaker() {
             cost_usd: 16.50,
         })
         .await
-        .expect("record usage on scp-pov");
+        .expect("record usage");
 
-    let scp_daily = runner
-        .db()
-        .get_channel_daily_cost("scp-pov")
-        .await
-        .expect("get scp-pov daily cost");
-    assert!(scp_daily >= 15.0);
+    assert!(runner.db().get_channel_daily_cost("canal-financas").await.unwrap() >= 15.0);
 
-    let backrooms_daily = runner
-        .db()
-        .get_channel_daily_cost("backrooms-files")
-        .await
-        .expect("get backrooms-files daily cost");
-    let ocultos_daily = runner
-        .db()
-        .get_channel_daily_cost("arquivos-ocultos")
-        .await
-        .expect("get arquivos-ocultos daily cost");
-    assert!((backrooms_daily - 0.0).abs() < 1e-6);
-    assert!((ocultos_daily - 0.0).abs() < 1e-6);
-
-    // 2. A new job on `scp-pov` must trip the daily budget circuit breaker at `ingest_dossier`
-    let blocked_scp_job = runner
+    // 2. A new job on `canal-financas` must trip the budget circuit breaker at the first agent
+    let blocked = runner
         .create_job(CreateJobRequest {
-            channel_slug: "scp-pov".to_string(),
-            topic: Some("SCP-096: O Homem Tímido".to_string()),
+            channel_slug: "canal-financas".to_string(),
+            topic: Some("Renda fixa vs variável".to_string()),
+            brief: None,
             source_url: None,
             auto_run: Some(false),
         })
         .await
-        .expect("create second scp-pov job");
+        .unwrap();
 
-    let blocked_after_run = runner
-        .run_job(&blocked_scp_job.id)
-        .await
-        .expect("run blocked scp-pov job");
-    assert_eq!(blocked_after_run.status, "waiting_approval");
+    let blocked_after = runner.run_job(&blocked.id).await.unwrap();
+    assert_eq!(blocked_after.status, "waiting_approval");
 
-    let blocked_ingest = runner
+    let first_stage = runner
         .db()
-        .get_job_stage(&blocked_scp_job.id, StageId::IngestDossier)
+        .get_job_stage(&blocked.id, "pesquisador")
         .await
-        .expect("get ingest_dossier stage for blocked scp-pov job");
-    assert_eq!(blocked_ingest.status, "waiting_approval");
-    let err_msg = blocked_ingest
+        .unwrap();
+    assert_eq!(first_stage.status, "waiting_approval");
+    assert!(first_stage
         .error_message
         .as_deref()
-        .unwrap_or_default();
-    assert!(
-        err_msg.contains("Budget Circuit Breaker"),
-        "expected Budget Circuit Breaker message on scp-pov, got: {err_msg}"
-    );
+        .unwrap_or("")
+        .contains("Budget Circuit Breaker"));
 
-    // 3. Meanwhile, `backrooms-files` and `arquivos-ocultos` must proceed past `ingest_dossier`
-    //    without triggering any budget circuit breaker.
+    // 3. Meanwhile, `canal-historia` and `canal-tecnologia` proceed unhindered
     for (slug, topic) in [
-        ("backrooms-files", "Nível 37: Sublimity (Poolrooms)"),
-        ("arquivos-ocultos", "O Enigma do Manuscrito Voynich"),
+        ("canal-historia", "A Rota da Seda"),
+        ("canal-tecnologia", "Como funciona o Wi-Fi"),
     ] {
         let job = runner
             .create_job(CreateJobRequest {
                 channel_slug: slug.to_string(),
                 topic: Some(topic.to_string()),
+                brief: None,
                 source_url: None,
                 auto_run: Some(false),
             })
             .await
-            .expect("create unaffected channel job");
+            .unwrap();
 
-        let after_run = runner.run_job(&job.id).await.expect("run unaffected channel job");
+        let after_run = runner.run_job(&job.id).await.unwrap();
         assert_eq!(after_run.status, "waiting_approval");
 
-        let ingest_stage = runner
-            .db()
-            .get_job_stage(&job.id, StageId::IngestDossier)
-            .await
-            .expect("get ingest_dossier stage");
-        assert_eq!(
-            ingest_stage.status, "approved",
-            "channel '{}' should not be blocked by scp-pov budget at ingest_dossier (err={:?})",
-            slug, ingest_stage.error_message
-        );
+        let pesquisador = runner.db().get_job_stage(&job.id, "pesquisador").await.unwrap();
+        assert_eq!(pesquisador.status, "approved");
 
-        let script_stage = runner
-            .db()
-            .get_job_stage(&job.id, StageId::ScriptAndRisk)
-            .await
-            .expect("get script_and_risk stage");
-        assert_eq!(
-            script_stage.status, "waiting_approval",
-            "channel '{}' should reach normal script_and_risk human checkpoint",
-            slug
-        );
-        assert!(
-            !script_stage
-                .error_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Budget Circuit Breaker"),
-            "channel '{}' should not trigger Budget Circuit Breaker at script_and_risk",
-            slug
-        );
+        let roteirista = runner.db().get_job_stage(&job.id, "roteirista").await.unwrap();
+        assert_eq!(roteirista.status, "waiting_approval");
+        assert!(!roteirista
+            .error_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("Budget Circuit Breaker"));
     }
 }

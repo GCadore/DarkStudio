@@ -8,39 +8,49 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::clients::{Clients, LlmRequest, LlmResponse, VisionImage, YoutubeUploadPayload};
-use crate::config::ChannelConfig;
+use crate::clients::{Clients, LlmRequest, LlmResponse, VisionImage};
+use crate::config::{
+    delete_skill, discover_skills, resolve_allowed_skills, save_skill, AgentDefinition,
+    AgentKind, AgentPipelineConfig, ChannelConfig, CreateChannelInput, SkillDefinition, SkillScope,
+};
 use crate::db::Database;
+use crate::engine::context_manager::AgentContextManager;
 use crate::engine::dag;
-use crate::engine::prompt_compiler::{compile_stage_prompt, count_script_metrics, CompiledPrompt};
+use crate::engine::file_bus::{BusInputFile, FileBus, BRIEF_FILENAME};
+use crate::engine::prompt_compiler::{compile_agent_prompt, count_script_metrics, CompiledPrompt};
 use crate::error::{AppError, Result};
 use crate::models::{
-    AddPitfallResponse, ApproveStageRequest, ArtifactSummary, CreateJobRequest, JobDetailResponse,
-    JobRow, JobStatus, NewUsageEntry, PipelineEvent, RetryStageRequest, RuntimeConfig, StageId,
-    StageStatus,
+    AddPitfallResponse, ApproveStageRequest, ArtifactSummary, CreateJobRequest,
+    CycleContextCleanupReport, JobDetailResponse, JobRow, JobStatus, NewUsageEntry, PipelineEvent,
+    RetryStageRequest, RuntimeConfig, StageStatus,
 };
 use crate::workers::{
-    concat_audio_files, mux_video_and_audio, normalize_loudnorm_two_pass, prepare_image_for_vision,
-    run_python_worker, WorkerOutput,
+    concat_audio_files, generate_flow_manifest, generate_thumbnail, mux_video_and_audio,
+    normalize_loudnorm_two_pass, run_blender_render, BlenderOptions, FlowOptions, RenderProfile,
+    ThumbOptions,
 };
 
-/// Hard cap on automatic retries per stage attempt (initial run + up to 2 retries).
+/// Hard cap on automatic retries per agent attempt (initial run + up to 2 retries).
 pub const MAX_STAGE_RETRIES: u32 = 2;
 
 const RETRY_BACKOFF_MS: [u64; 2] = [500, 1500];
 const ARTIFACT_PREVIEW_MAX_CHARS: usize = 2000;
+const CYCLE_MANIFEST_FILENAME: &str = "cycle_manifest.json";
 
 struct RunnerInner {
     db: Database,
     runtime: RuntimeConfig,
     clients: Clients,
     event_tx: broadcast::Sender<PipelineEvent>,
+    context_manager: AgentContextManager,
 }
 
-/// Deterministic DAG orchestrator for DarkOps multi-channel pipelines.
+/// Motor de orquestração genérico baseado em DAG de agentes configuráveis,
+/// skills com acesso restrito, barramento de comunicação por arquivos (`bus/`)
+/// e limpeza obrigatória de contexto ao fim de cada ciclo.
 #[derive(Clone)]
 pub struct PipelineRunner {
     inner: Arc<RunnerInner>,
@@ -67,6 +77,7 @@ impl PipelineRunner {
                 runtime,
                 clients,
                 event_tx,
+                context_manager: AgentContextManager::new(),
             }),
             dry_run,
         }
@@ -75,6 +86,10 @@ impl PipelineRunner {
     pub fn with_dry_run(mut self, dry_run: bool) -> Self {
         self.dry_run = dry_run;
         self
+    }
+
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
     }
 
     pub fn db(&self) -> &Database {
@@ -89,6 +104,10 @@ impl PipelineRunner {
         &self.inner.clients
     }
 
+    pub fn context_manager(&self) -> &AgentContextManager {
+        &self.inner.context_manager
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<PipelineEvent> {
         self.inner.event_tx.subscribe()
     }
@@ -96,6 +115,10 @@ impl PipelineRunner {
     fn emit(&self, event: PipelineEvent) {
         let _ = self.inner.event_tx.send(event);
     }
+
+    // -------------------------------------------------------------------------
+    // Gestão de Canais, Agentes e Skills
+    // -------------------------------------------------------------------------
 
     pub async fn sync_channels(&self) -> Result<Vec<ChannelConfig>> {
         let configs = ChannelConfig::discover_all(&self.inner.runtime.channels_dir)?;
@@ -112,12 +135,91 @@ impl PipelineRunner {
         ChannelConfig::load_from_dir(&self.inner.runtime.channels_dir, slug)
     }
 
+    pub async fn create_channel(&self, input: CreateChannelInput) -> Result<ChannelConfig> {
+        let cfg = ChannelConfig::create_channel(&self.inner.runtime.channels_dir, input)?;
+        let manifest_path = cfg.base_dir.join("channel.yaml");
+        self.db()
+            .sync_channel(&cfg, &manifest_path.to_string_lossy())
+            .await?;
+        Ok(cfg)
+    }
+
+    pub async fn delete_channel(&self, slug: &str) -> Result<()> {
+        ChannelConfig::delete_channel(&self.inner.runtime.channels_dir, slug)?;
+        self.db().delete_channel(slug).await?;
+        Ok(())
+    }
+
+    pub fn list_channel_agents(&self, slug: &str) -> Result<Vec<AgentDefinition>> {
+        let ch = self.load_channel(slug)?;
+        ch.load_agents()
+    }
+
+    pub fn save_channel_agents(
+        &self,
+        slug: &str,
+        agents: &[AgentDefinition],
+    ) -> Result<Vec<AgentDefinition>> {
+        let ch = self.load_channel(slug)?;
+        ch.save_agents(agents)?;
+        ch.load_agents()
+    }
+
+    pub fn list_skills(&self, channel_slug: Option<&str>) -> Result<Vec<SkillDefinition>> {
+        discover_skills(
+            &self.inner.runtime.skills_dir,
+            &self.inner.runtime.channels_dir,
+            channel_slug,
+        )
+    }
+
+    pub fn save_skill(
+        &self,
+        scope: &SkillScope,
+        slug: &str,
+        name: &str,
+        category: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<SkillDefinition> {
+        save_skill(
+            &self.inner.runtime.skills_dir,
+            &self.inner.runtime.channels_dir,
+            scope,
+            slug,
+            name,
+            category,
+            description,
+            body,
+        )
+    }
+
+    pub fn delete_skill(&self, path: &Path) -> Result<()> {
+        delete_skill(path)
+    }
+
+    // -------------------------------------------------------------------------
+    // Ciclo de Produção (Jobs + FileBus + DAG Dinâmico + Limpeza de Contexto)
+    // -------------------------------------------------------------------------
+
     pub async fn create_job(&self, req: CreateJobRequest) -> Result<JobRow> {
         let channel = self.load_channel(&req.channel_slug)?;
         let manifest_path = channel.base_dir.join("channel.yaml");
         self.db()
             .sync_channel(&channel, &manifest_path.to_string_lossy())
             .await?;
+
+        let agents = channel.load_agents()?;
+        dag::validate_agent_dag(&agents)?;
+
+        let enabled_agents: Vec<AgentDefinition> =
+            agents.iter().filter(|a| a.enabled).cloned().collect();
+        if enabled_agents.is_empty() {
+            return Err(AppError::Config(format!(
+                "Nenhum agente habilitado no canal '{}'. Configure ao menos um agente na aba Agentes.",
+                channel.slug
+            )));
+        }
 
         let date_part = Utc::now().format("%Y%m%d");
         let uuid_hex = Uuid::new_v4().simple().to_string();
@@ -136,8 +238,17 @@ impl PipelineRunner {
             .topic
             .as_deref()
             .map(str::trim)
-            .unwrap_or("")
-            .to_string();
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Novo vídeo — {}", channel.name));
+
+        let brief = req
+            .brief
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         let source_url = req
             .source_url
             .as_deref()
@@ -145,40 +256,52 @@ impl PipelineRunner {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
+        // Persiste o snapshot da equipe de agentes deste ciclo para garantir determinismo
+        let cycle_manifest_path = work_dir.join(CYCLE_MANIFEST_FILENAME);
+        let cycle_manifest = AgentPipelineConfig {
+            agents: enabled_agents.clone(),
+        };
+        std::fs::write(&cycle_manifest_path, serde_json::to_string_pretty(&cycle_manifest)?)?;
+
+        let stage_ids: Vec<String> = enabled_agents.iter().map(|a| a.id.clone()).collect();
         let job = self
             .db()
             .create_job(
                 &job_id,
                 &channel.slug,
                 &topic,
+                brief.as_deref(),
                 source_url.as_deref(),
                 &work_dir.to_string_lossy(),
+                &stage_ids,
             )
             .await?;
 
-        if !topic.is_empty() {
-            let ideas_path = work_dir.join(StageId::Ideation.artifact_filename());
-            let direct_payload = json!({
-                "mode": "direct_topic",
-                "channel_slug": channel.slug,
-                "chosen_topic": topic,
-                "source_url": source_url,
-                "created_at": Utc::now().to_rfc3339(),
-            });
-            write_json_pretty(&ideas_path, &direct_payload)?;
-            let ideas_str = ideas_path.to_string_lossy().to_string();
-            self.db()
-                .mark_stage_approved(&job.id, StageId::Ideation, Some(&ideas_str))
-                .await?;
+        let first_agents: Vec<String> = enabled_agents
+            .iter()
+            .filter(|a| a.depends_on.is_empty())
+            .map(|a| a.id.clone())
+            .collect();
 
-            self.emit(PipelineEvent::StageCompleted {
-                job_id: job.id.clone(),
-                channel_slug: channel.slug.clone(),
-                stage: StageId::Ideation.as_str().to_string(),
-                artifact_path: Some(ideas_str),
-                timestamp: Utc::now(),
-            });
-        }
+        let (_brief_path, brief_bytes) = FileBus::write_initial_brief(
+            &work_dir,
+            &job_id,
+            &channel,
+            &topic,
+            brief.as_deref(),
+            source_url.as_deref(),
+            &first_agents,
+        )?;
+
+        self.emit(PipelineEvent::FileHandoff {
+            job_id: job.id.clone(),
+            channel_slug: channel.slug.clone(),
+            from_agent: "usuario".to_string(),
+            to_agents: first_agents,
+            filename: BRIEF_FILENAME.to_string(),
+            bytes: brief_bytes,
+            timestamp: Utc::now(),
+        });
 
         self.emit(PipelineEvent::JobStatusChanged {
             job_id: job.id.clone(),
@@ -197,18 +320,31 @@ impl PipelineRunner {
         }
 
         let channel = self.load_channel(&initial_job.channel_slug)?;
+        let work_dir = PathBuf::from(&initial_job.work_dir);
+        let agents = self.load_cycle_agents(&work_dir, &channel)?;
 
         loop {
             let stage_rows = self.db().list_job_stages(job_id).await?;
-            let mut status_map: HashMap<StageId, StageStatus> =
+            let mut status_map: HashMap<String, StageStatus> =
                 HashMap::with_capacity(stage_rows.len());
             for row in &stage_rows {
-                let stage_id = StageId::from_str(&row.stage)?;
                 let stage_status = StageStatus::from_str(&row.status)?;
-                status_map.insert(stage_id, stage_status);
+                status_map.insert(row.stage.clone(), stage_status);
             }
 
-            if dag::is_pipeline_complete(&status_map) {
+            if dag::is_agent_pipeline_complete(&agents, &status_map) {
+                let _ = FileBus::package_deliverables(&work_dir);
+
+                // Garantia obrigatória: limpar contexto de todos os agentes envolvidos ao concluir o ciclo
+                self.clear_cycle_contexts_with_agents(
+                    job_id,
+                    &channel.slug,
+                    &work_dir,
+                    &agents,
+                    "cycle_completed",
+                )
+                .await?;
+
                 self.db()
                     .update_job_status(job_id, JobStatus::Completed)
                     .await?;
@@ -221,9 +357,9 @@ impl PipelineRunner {
                 return self.db().get_job(job_id).await;
             }
 
-            let ready = dag::ready_stages(&status_map);
+            let ready = dag::ready_agents(&agents, &status_map);
             if ready.is_empty() {
-                if dag::has_waiting_approval(&status_map) {
+                if dag::has_waiting_approval_map(&status_map) {
                     self.db()
                         .update_job_status(job_id, JobStatus::WaitingApproval)
                         .await?;
@@ -233,7 +369,7 @@ impl PipelineRunner {
                         status: JobStatus::WaitingApproval.as_str().to_string(),
                         timestamp: Utc::now(),
                     });
-                } else if dag::has_failed(&status_map) {
+                } else if dag::has_failed_map(&status_map) {
                     self.db()
                         .update_job_status(job_id, JobStatus::Failed)
                         .await?;
@@ -257,20 +393,21 @@ impl PipelineRunner {
                 timestamp: Utc::now(),
             });
 
+            let ready_ids: Vec<&str> = ready.iter().map(|a| a.id.as_str()).collect();
             info!(
                 job_id = %job_id,
                 channel = %channel.slug,
-                stages = ?ready,
-                "Executando etapa(s) pronta(s) do DAG"
+                agents = ?ready_ids,
+                "Executando agente(s) pronto(s) do DAG"
             );
 
             let mut join_set = JoinSet::new();
-            for stage in ready {
+            for agent in ready {
                 let runner = self.clone();
                 let ch = channel.clone();
                 let jid = job_id.to_string();
                 join_set.spawn(async move {
-                    runner.execute_stage_with_guards(&jid, &ch, stage).await
+                    runner.execute_agent_with_guards(&jid, &ch, agent).await
                 });
             }
 
@@ -278,7 +415,7 @@ impl PipelineRunner {
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
-                        warn!(job_id = %job_id, error = %err, "Etapa encerrou com erro");
+                        warn!(job_id = %job_id, error = %err, "Agente encerrou com erro");
                     }
                     Err(join_err) => {
                         return Err(AppError::Internal(format!(
@@ -293,7 +430,7 @@ impl PipelineRunner {
     pub async fn approve_stage(
         &self,
         job_id: &str,
-        stage: StageId,
+        agent_id: &str,
         req: ApproveStageRequest,
     ) -> Result<JobRow> {
         let job = self.db().get_job(job_id).await?;
@@ -308,6 +445,10 @@ impl PipelineRunner {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Descartado no checkpoint humano");
             self.db().discard_job(job_id, reason).await?;
+
+            // Garantia obrigatória: limpar contexto mesmo quando o ciclo é descartado
+            self.clear_cycle_contexts(job_id, "cycle_discarded").await?;
+
             self.emit(PipelineEvent::JobStatusChanged {
                 job_id: job_id.to_string(),
                 channel_slug: job.channel_slug.clone(),
@@ -317,10 +458,10 @@ impl PipelineRunner {
             return self.db().get_job(job_id).await;
         }
 
-        let approval_path = work_dir.join(format!("{}_approval.json", stage.as_str()));
+        let approval_path = work_dir.join(format!("{agent_id}_approval.json"));
         let approval_payload = json!({
             "job_id": job_id,
-            "stage": stage.as_str(),
+            "agent_id": agent_id,
             "approved_at": Utc::now().to_rfc3339(),
             "selection": req.selection,
             "edited_content": req.edited_content,
@@ -330,60 +471,40 @@ impl PipelineRunner {
         });
         write_json_pretty(&approval_path, &approval_payload)?;
 
-        if stage == StageId::ScriptAndRisk {
-            if let Some(edited) = req.edited_content.as_deref() {
-                let script_path = work_dir.join("03_script.md");
-                std::fs::write(&script_path, edited)?;
-
-                // Keep script metrics synchronized in 03_script_and_risk.json when edited by operator
-                if let Ok(channel) = self.load_channel(&job.channel_slug) {
-                    let risk_path = work_dir.join(StageId::ScriptAndRisk.artifact_filename());
-                    if risk_path.exists() {
-                        if let Ok(raw) = std::fs::read_to_string(&risk_path) {
-                            if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
-                                let metrics = count_script_metrics(edited, channel.wpm_target);
-                                if let Some(obj) = doc.as_object_mut() {
-                                    obj.insert("metrics".into(), serde_json::to_value(&metrics)?);
-                                    obj.insert("edited_by_operator".into(), json!(true));
-                                    obj.insert(
-                                        "script_preview".into(),
-                                        json!(truncate_chars(edited, 600)),
-                                    );
-                                }
-                                let _ = write_json_pretty(&risk_path, &doc);
-                            }
-                        }
+        if let Some(edited) = req.edited_content.as_deref() {
+            if let Ok(channel) = self.load_channel(&job.channel_slug) {
+                if let Ok(agents) = self.load_cycle_agents(&work_dir, &channel) {
+                    if let Some(agent) = agents.iter().find(|a| a.id == agent_id) {
+                        let _ = FileBus::write_bus_file_manual(&work_dir, &agent.output_file, edited);
                     }
                 }
             }
         }
 
-        if stage == StageId::Ideation {
-            let chosen_topic = req
-                .chosen_topic
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let chosen_url = req
-                .chosen_source_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+        let chosen_topic = req
+            .chosen_topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chosen_url = req
+            .chosen_source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-            if chosen_topic.is_some() || chosen_url.is_some() {
-                let topic_to_save = chosen_topic.unwrap_or(&job.topic);
-                self.db()
-                    .update_job_topic_and_source(job_id, topic_to_save, chosen_url)
-                    .await?;
-            }
+        if chosen_topic.is_some() || chosen_url.is_some() {
+            let topic_to_save = chosen_topic.unwrap_or(&job.topic);
+            self.db()
+                .update_job_topic_and_source(job_id, topic_to_save, chosen_url)
+                .await?;
         }
 
-        self.db().mark_stage_approved(job_id, stage, None).await?;
-        let stage_row = self.db().get_job_stage(job_id, stage).await?;
+        self.db().mark_stage_approved(job_id, agent_id, None).await?;
+        let stage_row = self.db().get_job_stage(job_id, agent_id).await?;
         self.emit(PipelineEvent::StageCompleted {
             job_id: job_id.to_string(),
             channel_slug: job.channel_slug,
-            stage: stage.as_str().to_string(),
+            stage: agent_id.to_string(),
             artifact_path: stage_row.artifact_path,
             timestamp: Utc::now(),
         });
@@ -398,7 +519,7 @@ impl PipelineRunner {
     pub async fn retry_stage(
         &self,
         job_id: &str,
-        stage: StageId,
+        agent_id: &str,
         req: RetryStageRequest,
     ) -> Result<JobRow> {
         let job = self.db().get_job(job_id).await?;
@@ -411,11 +532,11 @@ impl PipelineRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let note_path = work_dir.join(format!("{}_retry_note.txt", stage.as_str()));
+            let note_path = work_dir.join(format!("{agent_id}_retry_note.txt"));
             std::fs::write(&note_path, note)?;
         }
 
-        self.db().reset_stage_for_retry(job_id, stage).await?;
+        self.db().reset_stage_for_retry(job_id, agent_id).await?;
         self.db()
             .update_job_status(job_id, JobStatus::Queued)
             .await?;
@@ -434,6 +555,81 @@ impl PipelineRunner {
         }
     }
 
+    /// Limpa explicitamente todos os contextos dos agentes envolvidos em um ciclo.
+    pub async fn clear_cycle_contexts(
+        &self,
+        job_id: &str,
+        reason: &str,
+    ) -> Result<CycleContextCleanupReport> {
+        let job = self.db().get_job(job_id).await?;
+        let work_dir = PathBuf::from(&job.work_dir);
+        let agents = match self.load_channel(&job.channel_slug) {
+            Ok(ch) => self.load_cycle_agents(&work_dir, &ch).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        self.clear_cycle_contexts_with_agents(job_id, &job.channel_slug, &work_dir, &agents, reason)
+            .await
+    }
+
+    async fn clear_cycle_contexts_with_agents(
+        &self,
+        job_id: &str,
+        channel_slug: &str,
+        work_dir: &Path,
+        agents: &[AgentDefinition],
+        reason: &str,
+    ) -> Result<CycleContextCleanupReport> {
+        let involved: Vec<(String, String)> = agents
+            .iter()
+            .map(|a| (a.id.clone(), a.name.clone()))
+            .collect();
+
+        let report = self
+            .inner
+            .context_manager
+            .clear_cycle_contexts(work_dir, job_id, channel_slug, &involved, reason)
+            .await?;
+
+        self.db()
+            .mark_job_context_cleared(job_id, &report.cleared_at)
+            .await?;
+
+        let cleared_ids: Vec<String> = report
+            .agents_cleared
+            .iter()
+            .map(|a| a.agent_id.clone())
+            .collect();
+
+        info!(
+            job_id = %job_id,
+            channel = %channel_slug,
+            cleared_count = cleared_ids.len(),
+            reason = %reason,
+            "Contextos dos agentes limpos com sucesso ao fim do ciclo"
+        );
+
+        self.emit(PipelineEvent::CycleContextCleared {
+            job_id: job_id.to_string(),
+            channel_slug: channel_slug.to_string(),
+            cleared_agents: cleared_ids,
+            reason: reason.to_string(),
+            timestamp: Utc::now(),
+        });
+
+        Ok(report)
+    }
+
+    pub async fn update_bus_file(
+        &self,
+        job_id: &str,
+        filename: &str,
+        content: &str,
+    ) -> Result<PathBuf> {
+        let job = self.db().get_job(job_id).await?;
+        let work_dir = PathBuf::from(&job.work_dir);
+        FileBus::write_bus_file_manual(&work_dir, filename, content)
+    }
+
     pub async fn consolidate_pitfall(
         &self,
         channel_slug: &str,
@@ -442,7 +638,7 @@ impl PipelineRunner {
         let trimmed_feedback = feedback.trim();
         if trimmed_feedback.is_empty() {
             return Err(AppError::BadRequest(
-                "Feedback para consolidação de pitfall não pode ser vazio".into(),
+                "Feedback para regra do canal não pode ser vazio".into(),
             ));
         }
 
@@ -461,15 +657,16 @@ impl PipelineRunner {
                     .join("\n")
             };
             let req = LlmRequest {
-                model: channel.models.learning.clone(),
-                system_cached_prefix: "Você é um editor de regras editoriais para canais dark do YouTube. Destile o feedback humano em UMA ÚNICA regra curta, clara e acionável em português (máximo 160 caracteres, sem marcador de lista, sem aspas). Se o feedback repetir uma regra existente, refine-a sem criar duplicata.".to_string(),
+                model: channel.effective_default_model(),
+                system_cached_prefix: "Você é um editor de diretrizes editoriais. Destile o feedback humano em UMA ÚNICA regra curta, clara e acionável (máximo 160 caracteres, sem marcador de lista, sem aspas). Se repetir uma regra existente, refine-a sem duplicar.".to_string(),
                 user_message: format!(
-                    "Canal: {} ({})\n\nRegras existentes:\n{}\n\nNovo feedback do operador:\n{}\n\nResponda apenas com a regra consolidada em uma linha.",
+                    "Canal: {} ({})\n\nRegras existentes:\n{}\n\nNovo feedback:\n{}\n\nResponda apenas com a regra consolidada em uma linha.",
                     channel.name, channel.slug, existing_list, trimmed_feedback
                 ),
                 images: Vec::new(),
                 max_tokens: 180,
                 temperature: Some(0.2),
+                session_id: Some(format!("pitfall_{}", Uuid::new_v4().simple())),
             };
             let resp = self.clients().llm.complete(&req).await?;
             normalize_single_line_rule(&resp.text)
@@ -503,12 +700,12 @@ impl PipelineRunner {
         let mut artifacts = Vec::with_capacity(stages.len());
 
         for st in &stages {
-            let stage_id = StageId::from_str(&st.stage)?;
+            let fallback_path = work_dir.join("bus").join(format!("{}.md", st.stage));
             let path = st
                 .artifact_path
                 .as_deref()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| work_dir.join(stage_id.artifact_filename()));
+                .unwrap_or(fallback_path);
 
             let exists = path.exists();
             let preview = if exists {
@@ -525,31 +722,62 @@ impl PipelineRunner {
             });
         }
 
+        let bus_files = FileBus::list_bus_files(&work_dir).unwrap_or_default();
+        let handoff_log = FileBus::read_handoff_log(&work_dir).unwrap_or_default();
+        let active_contexts = self
+            .inner
+            .context_manager
+            .list_active_for_cycle(&work_dir, job_id)
+            .await;
+        let context_cleanup = AgentContextManager::read_cleanup_report(&work_dir);
+
         Ok(JobDetailResponse {
             job,
             stages,
             cost_breakdown,
             artifacts,
+            bus_files,
+            handoff_log,
+            active_contexts,
+            context_cleanup,
         })
     }
 
-    async fn execute_stage_with_guards(
+    // -------------------------------------------------------------------------
+    // Execução Individual de Agente (Budget Guard + Retries + FileBus + Contexto)
+    // -------------------------------------------------------------------------
+
+    fn load_cycle_agents(&self, work_dir: &Path, channel: &ChannelConfig) -> Result<Vec<AgentDefinition>> {
+        let manifest_path = work_dir.join(CYCLE_MANIFEST_FILENAME);
+        if manifest_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+                if let Ok(cfg) = serde_json::from_str::<AgentPipelineConfig>(&raw) {
+                    if !cfg.agents.is_empty() {
+                        return Ok(cfg.agents);
+                    }
+                }
+            }
+        }
+        channel.load_agents()
+    }
+
+    async fn execute_agent_with_guards(
         &self,
         job_id: &str,
         channel: &ChannelConfig,
-        stage: StageId,
+        agent: AgentDefinition,
     ) -> Result<()> {
-        // 1. Budget Circuit Breaker before any paid stage
-        if stage.is_paid() {
+        // 1. Budget Circuit Breaker before paid agents
+        if agent.kind.is_paid() {
             let job_spent = self.db().get_job_total_cost(job_id).await?;
             if job_spent >= channel.max_job_cost_usd {
                 let reason = format!(
-                    "Budget Circuit Breaker: custo do job (${job_spent:.4}) atingiu o limite máximo (${:.4}). Aprove manualmente ou descarte.",
+                    "Budget Circuit Breaker: custo do ciclo (${job_spent:.4}) atingiu o limite máximo (${:.4}). Aprove manualmente ou descarte.",
                     channel.max_job_cost_usd
                 );
                 warn!(
                     job_id = %job_id,
-                    stage = %stage,
+                    agent = %agent.id,
                     spent = job_spent,
                     limit = channel.max_job_cost_usd,
                     "Budget circuit breaker acionado (escopo: job)"
@@ -557,19 +785,19 @@ impl PipelineRunner {
                 self.emit(PipelineEvent::BudgetExceeded {
                     job_id: job_id.to_string(),
                     channel_slug: channel.slug.clone(),
-                    stage: stage.as_str().to_string(),
+                    stage: agent.id.clone(),
                     scope: "job".to_string(),
                     spent_usd: job_spent,
                     limit_usd: channel.max_job_cost_usd,
                     timestamp: Utc::now(),
                 });
                 self.db()
-                    .mark_stage_waiting_approval(job_id, stage, None, Some(&reason))
+                    .mark_stage_waiting_approval(job_id, &agent.id, None, Some(&reason))
                     .await?;
                 self.emit(PipelineEvent::StageWaitingApproval {
                     job_id: job_id.to_string(),
                     channel_slug: channel.slug.clone(),
-                    stage: stage.as_str().to_string(),
+                    stage: agent.id.clone(),
                     reason,
                     artifact_path: None,
                     timestamp: Utc::now(),
@@ -580,12 +808,12 @@ impl PipelineRunner {
             let daily_spent = self.db().get_channel_daily_cost(&channel.slug).await?;
             if daily_spent >= channel.daily_budget_usd {
                 let reason = format!(
-                    "Budget Circuit Breaker: gasto diário do canal '{}' (${daily_spent:.4}) atingiu o limite diário (${:.4}). Aprove manualmente ou aguarde.",
+                    "Budget Circuit Breaker: gasto diário do canal '{}' (${daily_spent:.4}) atingiu o teto diário (${:.4}). Aprove manualmente ou aguarde.",
                     channel.slug, channel.daily_budget_usd
                 );
                 warn!(
                     job_id = %job_id,
-                    stage = %stage,
+                    agent = %agent.id,
                     spent = daily_spent,
                     limit = channel.daily_budget_usd,
                     "Budget circuit breaker acionado (escopo: channel_daily)"
@@ -593,19 +821,19 @@ impl PipelineRunner {
                 self.emit(PipelineEvent::BudgetExceeded {
                     job_id: job_id.to_string(),
                     channel_slug: channel.slug.clone(),
-                    stage: stage.as_str().to_string(),
+                    stage: agent.id.clone(),
                     scope: "channel_daily".to_string(),
                     spent_usd: daily_spent,
                     limit_usd: channel.daily_budget_usd,
                     timestamp: Utc::now(),
                 });
                 self.db()
-                    .mark_stage_waiting_approval(job_id, stage, None, Some(&reason))
+                    .mark_stage_waiting_approval(job_id, &agent.id, None, Some(&reason))
                     .await?;
                 self.emit(PipelineEvent::StageWaitingApproval {
                     job_id: job_id.to_string(),
                     channel_slug: channel.slug.clone(),
-                    stage: stage.as_str().to_string(),
+                    stage: agent.id.clone(),
                     reason,
                     artifact_path: None,
                     timestamp: Utc::now(),
@@ -614,22 +842,22 @@ impl PipelineRunner {
             }
         }
 
-        // 2. Hard Cap Retries (MAX_STAGE_RETRIES = 2) with exponential backoff (500ms, 1500ms)
+        // 2. Retries with exponential backoff
         let mut last_err: Option<AppError> = None;
         let mut artifact_path: Option<PathBuf> = None;
 
         for retry_idx in 0..=MAX_STAGE_RETRIES {
-            let attempt = self.db().mark_stage_running(job_id, stage).await?;
+            let attempt = self.db().mark_stage_running(job_id, &agent.id).await?;
             self.emit(PipelineEvent::StageStarted {
                 job_id: job_id.to_string(),
                 channel_slug: channel.slug.clone(),
-                stage: stage.as_str().to_string(),
+                stage: agent.id.clone(),
                 attempt,
                 timestamp: Utc::now(),
             });
 
             let job = self.db().get_job(job_id).await?;
-            match self.run_stage_logic(&job, channel, stage).await {
+            match self.run_agent_logic(&job, channel, &agent).await {
                 Ok(path) => {
                     artifact_path = Some(path);
                     last_err = None;
@@ -639,11 +867,11 @@ impl PipelineRunner {
                     let retryable = is_retryable_error(&err);
                     warn!(
                         job_id = %job_id,
-                        stage = %stage,
+                        agent = %agent.id,
                         attempt = attempt,
                         retryable = retryable,
                         error = %err,
-                        "Falha na execução da etapa"
+                        "Falha na execução do agente"
                     );
                     if retryable && retry_idx < MAX_STAGE_RETRIES {
                         let backoff_ms = RETRY_BACKOFF_MS
@@ -663,12 +891,12 @@ impl PipelineRunner {
         if let Some(err) = last_err {
             let err_msg = err.to_string();
             self.db()
-                .mark_stage_failed(job_id, stage, &err_msg)
+                .mark_stage_failed(job_id, &agent.id, &err_msg)
                 .await?;
             self.emit(PipelineEvent::StageFailed {
                 job_id: job_id.to_string(),
                 channel_slug: channel.slug.clone(),
-                stage: stage.as_str().to_string(),
+                stage: agent.id.clone(),
                 error: err_msg,
                 timestamp: Utc::now(),
             });
@@ -678,15 +906,15 @@ impl PipelineRunner {
         let artifact_str = artifact_path.map(|p| p.to_string_lossy().to_string());
 
         // 3. Checkpoint pause vs automatic approval
-        if channel.has_checkpoint(stage) {
+        if agent.requires_approval {
             let reason = format!(
-                "Aguardando aprovação humana no checkpoint '{}'",
-                stage.display_name()
+                "Aguardando aprovação humana do arquivo '{}' ({})",
+                agent.output_file, agent.name
             );
             self.db()
                 .mark_stage_waiting_approval(
                     job_id,
-                    stage,
+                    &agent.id,
                     artifact_str.as_deref(),
                     Some(&reason),
                 )
@@ -694,19 +922,19 @@ impl PipelineRunner {
             self.emit(PipelineEvent::StageWaitingApproval {
                 job_id: job_id.to_string(),
                 channel_slug: channel.slug.clone(),
-                stage: stage.as_str().to_string(),
+                stage: agent.id.clone(),
                 reason,
                 artifact_path: artifact_str,
                 timestamp: Utc::now(),
             });
         } else {
             self.db()
-                .mark_stage_approved(job_id, stage, artifact_str.as_deref())
+                .mark_stage_approved(job_id, &agent.id, artifact_str.as_deref())
                 .await?;
             self.emit(PipelineEvent::StageCompleted {
                 job_id: job_id.to_string(),
                 channel_slug: channel.slug.clone(),
-                stage: stage.as_str().to_string(),
+                stage: agent.id.clone(),
                 artifact_path: artifact_str,
                 timestamp: Utc::now(),
             });
@@ -715,1175 +943,521 @@ impl PipelineRunner {
         Ok(())
     }
 
-    async fn run_stage_logic(
+    async fn run_agent_logic(
         &self,
         job: &JobRow,
         channel: &ChannelConfig,
-        stage: StageId,
+        agent: &AgentDefinition,
     ) -> Result<PathBuf> {
         let work_dir = PathBuf::from(&job.work_dir);
         std::fs::create_dir_all(&work_dir)?;
 
-        match stage {
-            StageId::Ideation => self.stage_ideation(job, channel, &work_dir).await,
-            StageId::IngestDossier => self.stage_ingest_dossier(job, channel, &work_dir).await,
-            StageId::ScriptAndRisk => self.stage_script_and_risk(job, channel, &work_dir).await,
-            StageId::VoicePreview => self.stage_voice_preview(job, channel, &work_dir).await,
-            StageId::AudioMaster => self.stage_audio_master(job, channel, &work_dir).await,
-            StageId::Thumbs => self.stage_thumbs(job, channel, &work_dir).await,
-            StageId::Metadata => self.stage_metadata(job, channel, &work_dir).await,
-            StageId::StillsPreview => self.stage_stills_preview(job, channel, &work_dir).await,
-            StageId::FinalRender => self.stage_final_render(job, channel, &work_dir).await,
-            StageId::Publish => self.stage_publish(job, channel, &work_dir).await,
-        }
-    }
+        // 1. Strict Skills Allowlist
+        let catalog = self.list_skills(Some(&channel.slug))?;
+        let allowed_skills = resolve_allowed_skills(&agent.allowed_skills, &catalog);
+        let allowed_skill_ids: Vec<String> =
+            allowed_skills.iter().map(|(def, _)| def.id.clone()).collect();
 
-    // -------------------------------------------------------------------------
-    // Stage 1: Market & Ideas
-    // -------------------------------------------------------------------------
-    async fn stage_ideation(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let history = self.db().list_topic_history(&channel.slug, 40).await?;
-        let retry_note = read_retry_note(work_dir, StageId::Ideation);
+        // 2. Exclusive file-based communication inputs from `bus/`
+        let input_files = FileBus::read_agent_inputs(&work_dir, agent)?;
+        let loaded_filenames: Vec<String> =
+            input_files.iter().map(|f| f.filename.clone()).collect();
 
-        let mut market_signals = serde_json::Map::new();
+        // 3. Isolated per-cycle context session
+        let session_id = self
+            .inner
+            .context_manager
+            .begin_agent_session(
+                &work_dir,
+                &job.id,
+                &channel.slug,
+                &agent.id,
+                &agent.name,
+                &allowed_skill_ids,
+                &loaded_filenames,
+                agent.kind.as_str(),
+            )
+            .await?;
 
-        if self.dry_run {
-            market_signals.insert(
-                "monid".into(),
-                json!({
-                    "mode": "dry_run",
-                    "endpoint": channel.ingestion.monid_endpoints.market_demand,
-                    "signals": ["Alta retenção em narrativas POV imersivas", "Baixa saturação em incidentes pouco explorados"]
-                }),
-            );
-            market_signals.insert(
-                "oraculo".into(),
-                json!({
-                    "mode": "dry_run",
-                    "avg_ctr_pct": 7.4,
-                    "top_hooks": ["Primeira pessoa em ambiente confinado", "Protocolo de contenção quebrado"]
-                }),
-            );
-        } else {
-            if self.clients().monid.is_configured()
-                && !channel.ingestion.monid_endpoints.market_demand.is_empty()
-            {
-                match self
-                    .clients()
-                    .monid
-                    .run_endpoint(
-                        &channel.ingestion.monid_endpoints.market_demand,
-                        json!({
-                            "query": channel.name,
-                            "channel_slug": channel.slug,
-                        }),
+        let retry_note = read_retry_note(&work_dir, &agent.id);
+        let model_to_use = agent
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| channel.effective_default_model());
+
+        match agent.kind {
+            AgentKind::Llm => {
+                let history = if agent.depends_on.is_empty() {
+                    Some(self.db().list_topic_history(&channel.slug, 20).await?)
+                } else {
+                    None
+                };
+
+                let compiled = compile_agent_prompt(
+                    channel,
+                    agent,
+                    &allowed_skills,
+                    &input_files,
+                    history.as_deref(),
+                    retry_note.as_deref(),
+                )?;
+
+                let synthetic = build_generic_synthetic_output(
+                    channel,
+                    job,
+                    agent,
+                    &allowed_skill_ids,
+                    &input_files,
+                );
+
+                let resp = self
+                    .complete_llm_agent(
+                        job,
+                        channel,
+                        agent,
+                        &model_to_use,
+                        &compiled,
+                        Vec::new(),
+                        Some(session_id),
+                        &synthetic,
                     )
-                    .await
-                {
-                    Ok(res) => {
+                    .await?;
+
+                self.inner
+                    .context_manager
+                    .record_exchange(
+                        &work_dir,
+                        &job.id,
+                        &agent.id,
+                        compiled.system_cached_prefix.len(),
+                        compiled.user_message.len(),
+                        resp.text.len(),
+                    )
+                    .await?;
+
+                let (out_path, bytes) = FileBus::write_agent_output(
+                    &work_dir,
+                    &job.id,
+                    &channel.slug,
+                    agent,
+                    &resp.text,
+                    &allowed_skill_ids,
+                    Some(&resp.model),
+                    Some(&resp.provider),
+                )?;
+
+                self.emit(PipelineEvent::FileHandoff {
+                    job_id: job.id.clone(),
+                    channel_slug: channel.slug.clone(),
+                    from_agent: agent.id.clone(),
+                    to_agents: agent.handoff_to.clone(),
+                    filename: agent.output_file.clone(),
+                    bytes,
+                    timestamp: Utc::now(),
+                });
+
+                Ok(out_path)
+            }
+
+            AgentKind::WebIngest => {
+                let target_url = job
+                    .source_url
+                    .clone()
+                    .or_else(|| extract_first_url_from_inputs(&input_files));
+
+                let body = if let Some(ref url) = target_url {
+                    if self.dry_run {
                         self.record_and_emit_usage(NewUsageEntry {
                             job_id: job.id.clone(),
                             channel_slug: channel.slug.clone(),
-                            stage: StageId::Ideation.as_str().to_string(),
-                            provider: "monid".to_string(),
-                            model_or_endpoint: channel
-                                .ingestion
-                                .monid_endpoints
-                                .market_demand
-                                .clone(),
+                            stage: agent.id.clone(),
+                            provider: "dry_run".to_string(),
+                            model_or_endpoint: "firecrawl_scrape".to_string(),
                             input_tokens: 0,
                             cached_tokens: 0,
                             output_tokens: 0,
                             units: 1.0,
-                            cost_usd: res.cost_usd,
+                            cost_usd: 0.0,
                         })
                         .await?;
-                        market_signals.insert("monid".into(), res.output);
+                        format!(
+                            "# Conteúdo Coletado (Dry-Run)\n\n- **Fonte:** {url}\n- **Tema:** {}\n\nResumo simulado da página fonte pronto para leitura do próximo agente.\n",
+                            job.topic
+                        )
+                    } else {
+                        let endpoint_override = if channel.ingestion.firecrawl_url.trim().is_empty()
+                        {
+                            None
+                        } else {
+                            Some(channel.ingestion.firecrawl_url.as_str())
+                        };
+                        let scraped = self
+                            .clients()
+                            .firecrawl
+                            .scrape(
+                                endpoint_override,
+                                url,
+                                channel.ingestion.firecrawl_max_age_ms,
+                            )
+                            .await?;
+                        self.record_and_emit_usage(NewUsageEntry {
+                            job_id: job.id.clone(),
+                            channel_slug: channel.slug.clone(),
+                            stage: agent.id.clone(),
+                            provider: "firecrawl".to_string(),
+                            model_or_endpoint: endpoint_override
+                                .unwrap_or(&self.runtime().firecrawl_url)
+                                .to_string(),
+                            input_tokens: 0,
+                            cached_tokens: 0,
+                            output_tokens: 0,
+                            units: 1.0,
+                            cost_usd: 0.0,
+                        })
+                        .await?;
+                        format!(
+                            "# Fonte Coletada via Firecrawl\n\n- **URL:** {}\n- **Título:** {}\n\n{}\n",
+                            scraped.url,
+                            scraped.title.as_deref().unwrap_or("(sem título)"),
+                            scraped.markdown
+                        )
                     }
-                    Err(err) => {
-                        warn!(job_id = %job.id, error = %err, "Falha ao consultar Monid na ideação");
-                        market_signals.insert("monid_error".into(), json!(err.to_string()));
-                    }
-                }
-            }
-
-            if self.clients().oraculo.is_configured() {
-                match self
-                    .clients()
-                    .oraculo
-                    .fetch_market_data(&channel.slug)
-                    .await
-                {
-                    Ok(data) => {
-                        market_signals.insert("oraculo".into(), data);
-                    }
-                    Err(err) => {
-                        warn!(job_id = %job.id, error = %err, "Falha ao consultar Oráculo na ideação");
-                        market_signals.insert("oraculo_error".into(), json!(err.to_string()));
-                    }
-                }
-            }
-        }
-
-        let market_context = serde_json::to_string_pretty(&Value::Object(market_signals.clone()))?;
-        let compiled = compile_stage_prompt(
-            channel,
-            "ideation",
-            Some(&history),
-            Some(&market_context),
-            retry_note.as_deref(),
-        )?;
-
-        let synthetic = json!({
-            "ideas": [
-                {
-                    "title": format!("POV: Você Foi Designado Para a Cela de Contenção do {} — Parte 1", channel.name),
-                    "topic": "SCP-3008 — A IKEA Infinita",
-                    "source_url": "https://scp-wiki.wikidot.com/scp-3008",
-                    "hook": "As luzes se apagam às 22h e os funcionários sem rosto anunciam que a loja fechou.",
-                    "estimated_ctr_score": 8.9
-                },
-                {
-                    "title": "POV: O Elevador da Fundação Parou no Subsolo Que Não Existe",
-                    "topic": "SCP-087 — A Escadaria",
-                    "source_url": "https://scp-wiki.wikidot.com/scp-087",
-                    "hook": "A cada lance descido, o choro lá embaixo fica mais perto.",
-                    "estimated_ctr_score": 8.5
-                },
-                {
-                    "title": "POV: Você Abriu o Arquivo Proibido do Setor 19",
-                    "topic": "SCP-093 — Objeto do Mar Vermelho",
-                    "source_url": "https://scp-wiki.wikidot.com/scp-093",
-                    "hook": "O espelho não reflete o laboratório, mas um mundo deserto sob céu alaranjado.",
-                    "estimated_ctr_score": 8.3
-                }
-            ]
-        })
-        .to_string();
-
-        let resp = self
-            .complete_llm_stage(
-                job,
-                channel,
-                StageId::Ideation,
-                &channel.models.ideation,
-                &compiled,
-                Vec::new(),
-                2048,
-                Some(0.7),
-                &synthetic,
-            )
-            .await?;
-
-        let parsed_ideas = parse_json_from_llm(&resp.text)
-            .unwrap_or_else(|| json!({ "raw_text": resp.text }));
-
-        let out_path = work_dir.join(StageId::Ideation.artifact_filename());
-        let payload = json!({
-            "stage": StageId::Ideation.as_str(),
-            "channel_slug": channel.slug,
-            "model": resp.model,
-            "provider": resp.provider,
-            "dry_run": self.dry_run,
-            "market_signals": Value::Object(market_signals),
-            "result": parsed_ideas,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 2: Ingest & Dossier
-    // -------------------------------------------------------------------------
-    async fn stage_ingest_dossier(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let retry_note = read_retry_note(work_dir, StageId::IngestDossier);
-        let history = self.db().list_topic_history(&channel.slug, 20).await?;
-
-        let topic = if !job.topic.trim().is_empty() {
-            job.topic.clone()
-        } else {
-            extract_topic_from_ideas(work_dir).unwrap_or_else(|| format!("Tema {}", channel.name))
-        };
-
-        let source_url = job
-            .source_url
-            .clone()
-            .or_else(|| extract_source_url_from_ideas(work_dir));
-
-        let scraped_context = if let Some(ref url) = source_url {
-            if self.dry_run {
-                self.record_and_emit_usage(NewUsageEntry {
-                    job_id: job.id.clone(),
-                    channel_slug: channel.slug.clone(),
-                    stage: StageId::IngestDossier.as_str().to_string(),
-                    provider: "dry_run".to_string(),
-                    model_or_endpoint: "firecrawl_scrape".to_string(),
-                    input_tokens: 0,
-                    cached_tokens: 0,
-                    output_tokens: 0,
-                    units: 1.0,
-                    cost_usd: 0.0,
-                })
-                .await?;
-                format!(
-                    "# Fonte Ingerida (Dry-Run Firecrawl)\nURL: {url}\nTema: {topic}\n\n[A] Registro primário simulado obtido com 0 tokens via Firecrawl local.\n[A] Licença aplicável: {}.\n",
-                    channel.license_type
-                )
-            } else {
-                let endpoint_override = if channel.ingestion.firecrawl_url.trim().is_empty() {
-                    None
                 } else {
-                    Some(channel.ingestion.firecrawl_url.as_str())
+                    format!(
+                        "# Coleta Web — {}\n\nNenhuma URL foi fornecida no briefing; encaminhando contexto disponível dos arquivos de entrada ({}).\n",
+                        job.topic,
+                        loaded_filenames.join(", ")
+                    )
                 };
-                let scraped = self
-                    .clients()
-                    .firecrawl
-                    .scrape(endpoint_override, url, channel.ingestion.firecrawl_max_age_ms)
-                    .await?;
-                self.record_and_emit_usage(NewUsageEntry {
-                    job_id: job.id.clone(),
-                    channel_slug: channel.slug.clone(),
-                    stage: StageId::IngestDossier.as_str().to_string(),
-                    provider: "firecrawl".to_string(),
-                    model_or_endpoint: endpoint_override
-                        .unwrap_or(&self.runtime().firecrawl_url)
-                        .to_string(),
-                    input_tokens: 0,
-                    cached_tokens: 0,
-                    output_tokens: 0,
-                    units: 1.0,
-                    cost_usd: 0.0,
-                })
-                .await?;
-                format!(
-                    "# Fonte Ingerida via Firecrawl\nURL: {}\nTítulo: {}\nTema: {}\n\n{}",
-                    scraped.url,
-                    scraped.title.as_deref().unwrap_or("(sem título)"),
-                    topic,
-                    scraped.markdown
-                )
-            }
-        } else {
-            format!(
-                "# Contexto Inicial\nTema selecionado: {topic}\nSem URL fonte fornecida; sintetizar dossiê verificável com marcação explícita [A] (Arquivo) e [I] (Inferência)."
-            )
-        };
 
-        let compiled = compile_stage_prompt(
-            channel,
-            "research",
-            Some(&history),
-            Some(&scraped_context),
-            retry_note.as_deref(),
-        )?;
-
-        let synthetic_dossier = format!(
-            "# Dossiê de Pesquisa — {topic}\n\n## Fatos Verificados [A]\n- [A] Tema principal: {topic}.\n- [A] Fonte primária: {}.\n- [A] Ambiente de contenção descrito com protocolos rígidos de observação visual e acesso controlado.\n\n## Elementos Atmosféricos e Inferências [I]\n- [I] Iluminação fluorescente fria com zumbido constante amplifica a tensão em primeira pessoa.\n- [I] Ritmo crescente de descoberta sensorial favorece retenção nos primeiros 45 segundos.\n\n## Atribuição e Licença\n- Licença: {}\n- Crédito obrigatório na descrição do vídeo com link para a fonte original.\n",
-            source_url.as_deref().unwrap_or("pesquisa interna"),
-            channel.license_type
-        );
-
-        let resp = self
-            .complete_llm_stage(
-                job,
-                channel,
-                StageId::IngestDossier,
-                &channel.models.dossier,
-                &compiled,
-                Vec::new(),
-                3072,
-                Some(0.3),
-                &synthetic_dossier,
-            )
-            .await?;
-
-        let out_path = work_dir.join(StageId::IngestDossier.artifact_filename());
-        std::fs::write(&out_path, &resp.text)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 3: Script + Deterministic WPM + Risk Check
-    // -------------------------------------------------------------------------
-    async fn stage_script_and_risk(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let dossier_path = work_dir.join(StageId::IngestDossier.artifact_filename());
-        let dossier = std::fs::read_to_string(&dossier_path).map_err(|e| {
-            AppError::NotFound(format!(
-                "Dossiê '{}' não encontrado para gerar roteiro: {e}",
-                dossier_path.display()
-            ))
-        })?;
-
-        let retry_note = read_retry_note(work_dir, StageId::ScriptAndRisk);
-        let script_prompt = compile_stage_prompt(
-            channel,
-            "script",
-            None,
-            Some(&dossier),
-            retry_note.as_deref(),
-        )?;
-
-        let topic_label = if job.topic.trim().is_empty() {
-            "o arquivo classificado".to_string()
-        } else {
-            job.topic.clone()
-        };
-
-        let synthetic_script = format!(
-            "[CENA 01 - Abertura]\nVocê passa o crachá pelo leitor metálico e o corredor do setor subterrâneo se abre diante dos seus olhos. O relatório sobre {topic_label} ainda pesa na prancheta enquanto o zumbido das lâmpadas frias preenche o silêncio absoluto da instalação.\n\n[CENA 02 - Investigação]\nA câmera de segurança registra cada passo até a antecâmara blindada. Os registros marcados como oficiais descrevem procedimentos rígidos que ninguém jamais deveria quebrar, mas o painel de aviso já está piscando em âmbar antes mesmo da porta destravar.\n\n[CENA 03 - Clímax e Encerramento]\nQuando o visor interno escurece por uma fração de segundo, você compreende por que nenhum técnico aceita o turno da madrugada. O protocolo exige manter a atenção total até a equipe de contenção assumir o posto e selar o acesso novamente.\n"
-        );
-
-        let script_resp = self
-            .complete_llm_stage(
-                job,
-                channel,
-                StageId::ScriptAndRisk,
-                &channel.models.script,
-                &script_prompt,
-                Vec::new(),
-                4096,
-                Some(0.7),
-                &synthetic_script,
-            )
-            .await?;
-
-        let script_path = work_dir.join("03_script.md");
-        std::fs::write(&script_path, &script_resp.text)?;
-
-        // Deterministic Rust word count & WPM calculation (0 tokens)
-        let metrics = count_script_metrics(&script_resp.text, channel.wpm_target);
-        let metrics_summary = format!(
-            "Métricas determinísticas (Rust): {} palavras, {} blocos de narração, duração estimada {:.1}s a {} WPM.",
-            metrics.word_count,
-            metrics.blocks.len(),
-            metrics.estimated_duration_secs,
-            metrics.wpm_target
-        );
-
-        // Monetization / Risk check pass
-        let risk_prompt = compile_stage_prompt(
-            channel,
-            "monetization",
-            None,
-            Some(&script_resp.text),
-            Some(&metrics_summary),
-        )?;
-
-        let synthetic_risk = json!({
-            "monetization_status": "green",
-            "policy_flags": [],
-            "license_ok": true,
-            "notes": "Roteiro sem gore gráfico explícito, adequado para monetização plena no YouTube."
-        })
-        .to_string();
-
-        let risk_resp = self
-            .complete_llm_stage(
-                job,
-                channel,
-                StageId::ScriptAndRisk,
-                &channel.models.risk_check,
-                &risk_prompt,
-                Vec::new(),
-                1024,
-                Some(0.1),
-                &synthetic_risk,
-            )
-            .await?;
-
-        let risk_assessment = parse_json_from_llm(&risk_resp.text)
-            .unwrap_or_else(|| json!({ "raw_assessment": risk_resp.text }));
-
-        let out_path = work_dir.join(StageId::ScriptAndRisk.artifact_filename());
-        let payload = json!({
-            "stage": StageId::ScriptAndRisk.as_str(),
-            "script_path": script_path.to_string_lossy(),
-            "script_model": script_resp.model,
-            "risk_model": risk_resp.model,
-            "dry_run": self.dry_run,
-            "metrics": metrics,
-            "risk_assessment": risk_assessment,
-            "script_preview": truncate_chars(&script_resp.text, 600),
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 4: Voice Preview
-    // -------------------------------------------------------------------------
-    async fn stage_voice_preview(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let script_path = work_dir.join("03_script.md");
-        let script_text = std::fs::read_to_string(&script_path).map_err(|e| {
-            AppError::NotFound(format!(
-                "Roteiro '{}' não encontrado para VoicePreview: {e}",
-                script_path.display()
-            ))
-        })?;
-
-        let metrics = count_script_metrics(&script_text, channel.wpm_target);
-        let preview_blocks = channel.audio.preview_blocks.max(1);
-        let selected_blocks: Vec<String> = metrics
-            .blocks
-            .iter()
-            .take(preview_blocks)
-            .cloned()
-            .collect();
-        let preview_chars: usize = selected_blocks.iter().map(|b| b.chars().count()).sum();
-
-        let audio_dir = work_dir.join("audio");
-        std::fs::create_dir_all(&audio_dir)?;
-        let preview_audio_path = audio_dir.join("preview.mp3");
-
-        let (characters, alignment, cost_usd) =
-            if !self.dry_run && self.clients().elevenlabs.is_configured() {
-                let tts = self
-                    .clients()
-                    .elevenlabs
-                    .synthesize_preview(&channel.audio.voice_id, &metrics.blocks, preview_blocks)
-                    .await?;
-                std::fs::write(&preview_audio_path, &tts.audio_bytes)?;
-                self.record_and_emit_usage(NewUsageEntry {
-                    job_id: job.id.clone(),
-                    channel_slug: channel.slug.clone(),
-                    stage: StageId::VoicePreview.as_str().to_string(),
-                    provider: "elevenlabs".to_string(),
-                    model_or_endpoint: format!("tts_preview:{}", channel.audio.voice_id),
-                    input_tokens: 0,
-                    cached_tokens: 0,
-                    output_tokens: 0,
-                    units: tts.characters as f64,
-                    cost_usd: tts.estimated_cost_usd,
-                })
-                .await?;
-                (tts.characters, tts.alignment, tts.estimated_cost_usd)
-            } else if self.dry_run {
-                std::fs::write(&preview_audio_path, b"DRY_RUN_PREVIEW_MP3")?;
-                self.record_and_emit_usage(NewUsageEntry {
-                    job_id: job.id.clone(),
-                    channel_slug: channel.slug.clone(),
-                    stage: StageId::VoicePreview.as_str().to_string(),
-                    provider: "dry_run".to_string(),
-                    model_or_endpoint: "elevenlabs_preview".to_string(),
-                    input_tokens: 0,
-                    cached_tokens: 0,
-                    output_tokens: 0,
-                    units: preview_chars as f64,
-                    cost_usd: 0.0,
-                })
-                .await?;
-                (
-                    preview_chars,
-                    json!({ "mode": "dry_run", "blocks": selected_blocks.len() }),
-                    0.0,
-                )
-            } else {
-                return Err(AppError::Config(
-                    "ELEVENLABS_API_KEY não configurada para VoicePreview (ou execute com --dry-run)"
-                        .into(),
-                ));
-            };
-
-        let out_path = work_dir.join(StageId::VoicePreview.artifact_filename());
-        let payload = json!({
-            "stage": StageId::VoicePreview.as_str(),
-            "voice_id": channel.audio.voice_id,
-            "preview_blocks": preview_blocks,
-            "preview_audio_path": preview_audio_path.to_string_lossy(),
-            "characters": characters,
-            "estimated_cost_usd": cost_usd,
-            "alignment": alignment,
-            "dry_run": self.dry_run,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 5A: Audio Master (Parallel branch)
-    // -------------------------------------------------------------------------
-    async fn stage_audio_master(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let script_path = work_dir.join("03_script.md");
-        let script_text = std::fs::read_to_string(&script_path).map_err(|e| {
-            AppError::NotFound(format!(
-                "Roteiro '{}' não encontrado para AudioMaster: {e}",
-                script_path.display()
-            ))
-        })?;
-
-        let metrics = count_script_metrics(&script_text, channel.wpm_target);
-        let audio_dir = work_dir.join("audio");
-        std::fs::create_dir_all(&audio_dir)?;
-
-        let mut scene_files: Vec<PathBuf> = Vec::new();
-        let mut scene_manifest: Vec<Value> = Vec::new();
-        let mut total_chars: usize = 0;
-        let mut total_cost: f64 = 0.0;
-
-        let raw_master_path = audio_dir.join("master_raw.mp3");
-        let normalized_master_path = audio_dir.join("master_loudnorm.wav");
-        let mut loudness_measurement: Option<Value> = None;
-
-        if !self.dry_run && self.clients().elevenlabs.is_configured() {
-            for (idx, block) in metrics.blocks.iter().enumerate() {
-                let tts = self
-                    .clients()
-                    .elevenlabs
-                    .synthesize_with_timestamps(&channel.audio.voice_id, block, None)
+                self.inner
+                    .context_manager
+                    .record_exchange(&work_dir, &job.id, &agent.id, 0, 0, body.len())
                     .await?;
 
-                let scene_path = audio_dir.join(format!("scene_{:03}.mp3", idx + 1));
-                std::fs::write(&scene_path, &tts.audio_bytes)?;
-                total_chars += tts.characters;
-                total_cost += tts.estimated_cost_usd;
+                let (out_path, bytes) = FileBus::write_agent_output(
+                    &work_dir,
+                    &job.id,
+                    &channel.slug,
+                    agent,
+                    &body,
+                    &allowed_skill_ids,
+                    None,
+                    Some("firecrawl"),
+                )?;
 
-                self.record_and_emit_usage(NewUsageEntry {
+                self.emit(PipelineEvent::FileHandoff {
                     job_id: job.id.clone(),
                     channel_slug: channel.slug.clone(),
-                    stage: StageId::AudioMaster.as_str().to_string(),
-                    provider: "elevenlabs".to_string(),
-                    model_or_endpoint: format!("tts_scene_{:03}", idx + 1),
-                    input_tokens: 0,
-                    cached_tokens: 0,
-                    output_tokens: 0,
-                    units: tts.characters as f64,
-                    cost_usd: tts.estimated_cost_usd,
-                })
-                .await?;
+                    from_agent: agent.id.clone(),
+                    to_agents: agent.handoff_to.clone(),
+                    filename: agent.output_file.clone(),
+                    bytes,
+                    timestamp: Utc::now(),
+                });
 
-                scene_manifest.push(json!({
-                    "scene_index": idx + 1,
-                    "path": scene_path.to_string_lossy(),
-                    "characters": tts.characters,
-                    "alignment": tts.alignment,
-                }));
-                scene_files.push(scene_path);
+                Ok(out_path)
             }
 
-            if !scene_files.is_empty() {
-                concat_audio_files(&scene_files, &raw_master_path).await?;
-                let measured = normalize_loudnorm_two_pass(
-                    &raw_master_path,
-                    &normalized_master_path,
-                    channel.audio.target_lufs,
-                )
-                .await?;
-                loudness_measurement = Some(serde_json::to_value(measured)?);
-            }
-        } else if self.dry_run {
-            for (idx, block) in metrics.blocks.iter().enumerate() {
-                let chars = block.chars().count();
-                total_chars += chars;
-                let scene_path = audio_dir.join(format!("scene_{:03}.mp3", idx + 1));
-                std::fs::write(&scene_path, format!("DRY_RUN_SCENE_{:03}", idx + 1))?;
-                scene_manifest.push(json!({
-                    "scene_index": idx + 1,
-                    "path": scene_path.to_string_lossy(),
-                    "characters": chars,
-                    "dry_run": true,
-                }));
-                scene_files.push(scene_path);
-            }
-            std::fs::write(&normalized_master_path, b"DRY_RUN_LOUDNORM_MASTER")?;
-            self.record_and_emit_usage(NewUsageEntry {
-                job_id: job.id.clone(),
-                channel_slug: channel.slug.clone(),
-                stage: StageId::AudioMaster.as_str().to_string(),
-                provider: "dry_run".to_string(),
-                model_or_endpoint: "elevenlabs_master_loudnorm".to_string(),
-                input_tokens: 0,
-                cached_tokens: 0,
-                output_tokens: 0,
-                units: total_chars as f64,
-                cost_usd: 0.0,
-            })
-            .await?;
-            loudness_measurement = Some(json!({
-                "mode": "dry_run",
-                "target_lufs": channel.audio.target_lufs,
-            }));
-        } else {
-            return Err(AppError::Config(
-                "ELEVENLABS_API_KEY não configurada para AudioMaster (ou execute com --dry-run)"
-                    .into(),
-            ));
-        }
+            AgentKind::AudioTts => {
+                let script_text = pick_script_text_from_inputs(&input_files, &job.topic);
+                let metrics = count_script_metrics(&script_text, channel.wpm_target);
+                let audio_dir = work_dir.join("audio");
+                std::fs::create_dir_all(&audio_dir)?;
+                let preview_path = audio_dir.join("preview.mp3");
+                let normalized_path = audio_dir.join("master_loudnorm.wav");
 
-        let out_path = work_dir.join(StageId::AudioMaster.artifact_filename());
-        let payload = json!({
-            "stage": StageId::AudioMaster.as_str(),
-            "voice_id": channel.audio.voice_id,
-            "target_lufs": channel.audio.target_lufs,
-            "scene_count": scene_files.len(),
-            "total_characters": total_chars,
-            "total_cost_usd": total_cost,
-            "master_audio_path": normalized_master_path.to_string_lossy(),
-            "loudness_measurement": loudness_measurement,
-            "scenes": scene_manifest,
-            "dry_run": self.dry_run,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
+                let mut scene_files = Vec::new();
+                let mut total_chars = 0usize;
+                let mut total_cost = 0.0f64;
 
-    // -------------------------------------------------------------------------
-    // Stage 5B: Visuals & Thumbs (Parallel branch)
-    // -------------------------------------------------------------------------
-    async fn stage_thumbs(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let thumbs_dir = work_dir.join("thumbs");
-        std::fs::create_dir_all(&thumbs_dir)?;
-
-        let flow_output = self
-            .run_optional_python_worker(
-                job,
-                channel,
-                StageId::Thumbs,
-                &channel.visual.flow_script,
-                work_dir,
-                &[],
-            )
-            .await?;
-
-        let thumb_output = self
-            .run_optional_python_worker(
-                job,
-                channel,
-                StageId::Thumbs,
-                &channel.visual.thumb_script,
-                work_dir,
-                &[],
-            )
-            .await?;
-
-        // Collect candidate image artifacts emitted by workers
-        let mut candidate_paths: Vec<PathBuf> = Vec::new();
-        for artifact in flow_output
-            .artifacts
-            .iter()
-            .chain(thumb_output.artifacts.iter())
-        {
-            let p = PathBuf::from(artifact);
-            let resolved = if p.is_absolute() {
-                p
-            } else if work_dir.join(&p).exists() {
-                work_dir.join(&p)
-            } else {
-                p
-            };
-            if resolved.exists() && is_image_path(&resolved) && !candidate_paths.contains(&resolved)
-            {
-                candidate_paths.push(resolved);
-            }
-        }
-
-        // Resize candidates to vision_max_px (default 512px) for cheap multimodal Vision filtering
-        let mut vision_images: Vec<VisionImage> = Vec::new();
-        let mut prepared_meta: Vec<Value> = Vec::new();
-        for img_path in candidate_paths.iter().take(6) {
-            match prepare_image_for_vision(img_path, channel.visual.vision_max_px) {
-                Ok(prepared) => {
-                    prepared_meta.push(json!({
-                        "path": img_path.to_string_lossy(),
-                        "resized_width": prepared.width,
-                        "resized_height": prepared.height,
-                        "media_type": prepared.media_type,
-                    }));
-                    vision_images.push(VisionImage {
-                        media_type: prepared.media_type,
-                        base64_data: prepared.base64_data,
-                    });
-                }
-                Err(err) => {
-                    warn!(
-                        job_id = %job.id,
-                        path = %img_path.display(),
-                        error = %err,
-                        "Ignorando imagem candidata inválida para Vision"
-                    );
-                }
-            }
-        }
-
-        let vision_ranking = if !vision_images.is_empty()
-            && (self.dry_run || self.clients().llm.is_configured())
-        {
-            let pitfalls = channel.load_pitfalls().unwrap_or_default();
-            let system_prefix = if pitfalls.trim().is_empty() {
-                "Você é um diretor de arte especializado em CTR de thumbnails para YouTube. Avalie as imagens candidatas em ordem e retorne JSON com o ranking e a melhor candidata.".to_string()
-            } else {
-                format!(
-                    "Você é um diretor de arte especializado em CTR de thumbnails para YouTube. Avalie as imagens candidatas e retorne JSON com o ranking.\n\n---\n\n{}",
-                    pitfalls.trim()
-                )
-            };
-
-            let compiled = CompiledPrompt {
-                system_cached_prefix: system_prefix,
-                user_message: format!(
-                    "Canal: {} | Tema: {}\nAvalie as {} imagens candidatas (redimensionadas para <= {}px) considerando legibilidade mobile, contraste e curiosidade.",
-                    channel.name,
-                    job.topic,
-                    vision_images.len(),
-                    channel.visual.vision_max_px
-                ),
-            };
-
-            let synthetic_ranking = json!({
-                "recommended_index": 0,
-                "reason": "Maior contraste e legibilidade em telas pequenas (dry-run).",
-                "candidates_evaluated": vision_images.len(),
-            })
-            .to_string();
-
-            let resp = self
-                .complete_llm_stage(
-                    job,
-                    channel,
-                    StageId::Thumbs,
-                    &channel.models.vision_filter,
-                    &compiled,
-                    vision_images,
-                    768,
-                    Some(0.2),
-                    &synthetic_ranking,
-                )
-                .await?;
-
-            parse_json_from_llm(&resp.text).unwrap_or_else(|| json!({ "raw_ranking": resp.text }))
-        } else {
-            json!({
-                "skipped": true,
-                "reason": if candidate_paths.is_empty() {
-                    "Nenhuma imagem candidata encontrada para filtro Vision"
-                } else {
-                    "LLM Vision não configurado"
-                }
-            })
-        };
-
-        let out_path = work_dir.join(StageId::Thumbs.artifact_filename());
-        let payload = json!({
-            "stage": StageId::Thumbs.as_str(),
-            "vision_max_px": channel.visual.vision_max_px,
-            "flow_worker": flow_output,
-            "thumb_worker": thumb_output,
-            "candidate_images": candidate_paths
-                .iter()
-                .map(|p| p.to_string_lossy().to_string())
-                .collect::<Vec<_>>(),
-            "vision_prepared": prepared_meta,
-            "vision_ranking": vision_ranking,
-            "dry_run": self.dry_run,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 5C: Metadata (Parallel branch)
-    // -------------------------------------------------------------------------
-    async fn stage_metadata(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let script_text =
-            std::fs::read_to_string(work_dir.join("03_script.md")).unwrap_or_default();
-        let dossier_text = std::fs::read_to_string(
-            work_dir.join(StageId::IngestDossier.artifact_filename()),
-        )
-        .unwrap_or_default();
-        let retry_note = read_retry_note(work_dir, StageId::Metadata);
-
-        let combined_context = format!(
-            "Tema: {}\nFonte: {}\nLicença obrigatória: {}\n\n### Roteiro\n{}\n\n### Dossiê\n{}",
-            job.topic,
-            job.source_url.as_deref().unwrap_or("(não informada)"),
-            channel.license_type,
-            truncate_chars(&script_text, 4000),
-            truncate_chars(&dossier_text, 2500),
-        );
-
-        let compiled = match compile_stage_prompt(
-            channel,
-            "metadata",
-            None,
-            Some(&combined_context),
-            retry_note.as_deref(),
-        ) {
-            Ok(c) => c,
-            Err(_) => {
-                let pitfalls = channel.load_pitfalls().unwrap_or_default();
-                let mut prefix = format!(
-                    "Você é um estrategista de SEO e empacotamento para YouTube do canal '{}'. Gere JSON com exatamente 3 opções de título (campo `titles`), descrição otimizada (`description`), tags (`tags`) e bloco de atribuição legal obrigatório para licença `{}` (`attribution_block`).",
-                    channel.name, channel.license_type
-                );
-                if !pitfalls.trim().is_empty() {
-                    prefix.push_str("\n\n---\n\n");
-                    prefix.push_str(pitfalls.trim());
-                }
-                let mut user_msg = combined_context;
-                if let Some(note) = retry_note.as_deref().filter(|s| !s.trim().is_empty()) {
-                    user_msg.push_str("\n\n---\n\n## Ajustes Solicitados\n");
-                    user_msg.push_str(note);
-                }
-                CompiledPrompt {
-                    system_cached_prefix: prefix,
-                    user_message: user_msg,
-                }
-            }
-        };
-
-        let topic_clean = if job.topic.trim().is_empty() {
-            "Incidente Classificado".to_string()
-        } else {
-            job.topic.clone()
-        };
-        let attribution_block = format!(
-            "Baseado na obra original ({}) licenciada sob {}. Fonte: {}",
-            topic_clean,
-            channel.license_type,
-            job.source_url.as_deref().unwrap_or("https://scp-wiki.wikidot.com")
-        );
-
-        let synthetic_meta = json!({
-            "titles": [
-                format!("POV: Você Entrou na Contenção de {} e as Luzes Apagaram", topic_clean),
-                format!("O Que Acontece Quando Você Ignora o Protocolo de {}", topic_clean),
-                format!("Relato Completo: A Noite Mais Longa com {}", topic_clean)
-            ],
-            "description": format!(
-                "Uma narrativa imersiva em primeira pessoa baseada nos arquivos de {}.\n\n{}",
-                topic_clean, attribution_block
-            ),
-            "tags": [channel.slug, topic_clean, "pov", "narrativa", "misterio"],
-            "attribution_block": attribution_block,
-        })
-        .to_string();
-
-        let resp = self
-            .complete_llm_stage(
-                job,
-                channel,
-                StageId::Metadata,
-                &channel.models.metadata,
-                &compiled,
-                Vec::new(),
-                1536,
-                Some(0.6),
-                &synthetic_meta,
-            )
-            .await?;
-
-        let parsed = parse_json_from_llm(&resp.text).unwrap_or_else(|| {
-            json!({
-                "titles": [topic_clean],
-                "description": resp.text,
-                "attribution_block": attribution_block,
-            })
-        });
-
-        let out_path = work_dir.join(StageId::Metadata.artifact_filename());
-        let payload = json!({
-            "stage": StageId::Metadata.as_str(),
-            "model": resp.model,
-            "provider": resp.provider,
-            "license_type": channel.license_type,
-            "dry_run": self.dry_run,
-            "metadata": parsed,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 6: Stills & Animation Preview (Fan-in after 5A + 5B + 5C)
-    // -------------------------------------------------------------------------
-    async fn stage_stills_preview(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let extra_args = vec!["--mode".to_string(), "preview".to_string()];
-        let worker_out = self
-            .run_optional_python_worker(
-                job,
-                channel,
-                StageId::StillsPreview,
-                &channel.visual.worker_script,
-                work_dir,
-                &extra_args,
-            )
-            .await?;
-
-        let out_path = work_dir.join(StageId::StillsPreview.artifact_filename());
-        let payload = json!({
-            "stage": StageId::StillsPreview.as_str(),
-            "engine": channel.visual.engine,
-            "mode": "preview",
-            "worker_output": worker_out,
-            "dry_run": self.dry_run,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 7: Final Render & Muxing
-    // -------------------------------------------------------------------------
-    async fn stage_final_render(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let extra_args = vec!["--mode".to_string(), "final".to_string()];
-        let worker_out = self
-            .run_optional_python_worker(
-                job,
-                channel,
-                StageId::FinalRender,
-                &channel.visual.worker_script,
-                work_dir,
-                &extra_args,
-            )
-            .await?;
-
-        let rendered_video = worker_out
-            .artifacts
-            .iter()
-            .map(PathBuf::from)
-            .map(|p| {
-                if p.is_absolute() || p.exists() {
-                    p
-                } else {
-                    work_dir.join(p)
-                }
-            })
-            .find(|p| is_video_path(p) && is_non_empty_file(p));
-
-        let master_audio = read_master_audio_path(work_dir)
-            .filter(|p| is_non_empty_file(p));
-
-        let mut final_video_path = rendered_video
-            .clone()
-            .unwrap_or_else(|| work_dir.join("render").join("final_video.mp4"));
-        let mut muxed = false;
-
-        if !self.dry_run {
-            if let (Some(video), Some(audio)) = (&rendered_video, &master_audio) {
-                let muxed_out = work_dir.join("render").join("final_muxed.mp4");
-                mux_video_and_audio(video, audio, &muxed_out).await?;
-                final_video_path = muxed_out;
-                muxed = true;
-            }
-        } else {
-            let render_dir = work_dir.join("render");
-            std::fs::create_dir_all(&render_dir)?;
-            if !final_video_path.exists() {
-                std::fs::write(&final_video_path, b"DRY_RUN_FINAL_VIDEO_MP4")?;
-            }
-        }
-
-        let out_path = work_dir.join(StageId::FinalRender.artifact_filename());
-        let payload = json!({
-            "stage": StageId::FinalRender.as_str(),
-            "engine": channel.visual.engine,
-            "mode": "final",
-            "worker_output": worker_out,
-            "final_video_path": final_video_path.to_string_lossy(),
-            "master_audio_path": master_audio.map(|p| p.to_string_lossy().to_string()),
-            "muxed": muxed,
-            "dry_run": self.dry_run,
-            "generated_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 8: Delivery & Publish
-    // -------------------------------------------------------------------------
-    async fn stage_publish(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        work_dir: &Path,
-    ) -> Result<PathBuf> {
-        let delivery_dir = work_dir.join("delivery");
-        std::fs::create_dir_all(&delivery_dir)?;
-
-        let metadata_doc = read_json_if_exists(&work_dir.join(StageId::Metadata.artifact_filename()));
-        let thumbs_doc = read_json_if_exists(&work_dir.join(StageId::Thumbs.artifact_filename()));
-        let render_doc =
-            read_json_if_exists(&work_dir.join(StageId::FinalRender.artifact_filename()));
-
-        let title = metadata_doc
-            .as_ref()
-            .and_then(|d| d.pointer("/metadata/titles/0"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                if job.topic.trim().is_empty() {
-                    format!("{} — {}", channel.name, job.id)
-                } else {
-                    job.topic.clone()
-                }
-            });
-
-        let description = metadata_doc
-            .as_ref()
-            .and_then(|d| d.pointer("/metadata/description"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        let video_path = render_doc
-            .as_ref()
-            .and_then(|d| d.get("final_video_path"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| work_dir.join("render").join("final_video.mp4").to_string_lossy().to_string());
-
-        let thumbnail_path = thumbs_doc
-            .as_ref()
-            .and_then(|d| d.pointer("/candidate_images/0"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        // Copy deliverables into local work_dir/delivery/
-        let mut copied_local: Vec<String> = Vec::new();
-        for src_opt in [Some(video_path.as_str()), thumbnail_path.as_deref()] {
-            if let Some(src_str) = src_opt {
-                let src = Path::new(src_str);
-                if src.exists() && src.is_file() {
-                    if let Some(fname) = src.file_name() {
-                        let dst = delivery_dir.join(fname);
-                        if std::fs::copy(src, &dst).is_ok() {
-                            copied_local.push(dst.to_string_lossy().to_string());
+                if !self.dry_run && self.clients().elevenlabs.is_configured() {
+                    if channel.audio.voice_id.trim().is_empty() {
+                        return Err(AppError::Config(
+                            "voice_id do canal não configurado em channel.yaml".into(),
+                        ));
+                    }
+                    for (idx, block) in metrics.blocks.iter().enumerate() {
+                        let tts = self
+                            .clients()
+                            .elevenlabs
+                            .synthesize_with_timestamps(&channel.audio.voice_id, block, None)
+                            .await?;
+                        let scene_path = audio_dir.join(format!("scene_{:03}.mp3", idx + 1));
+                        std::fs::write(&scene_path, &tts.audio_bytes)?;
+                        if idx == 0 {
+                            std::fs::write(&preview_path, &tts.audio_bytes)?;
                         }
+                        total_chars += tts.characters;
+                        total_cost += tts.estimated_cost_usd;
+
+                        self.record_and_emit_usage(NewUsageEntry {
+                            job_id: job.id.clone(),
+                            channel_slug: channel.slug.clone(),
+                            stage: agent.id.clone(),
+                            provider: "elevenlabs".to_string(),
+                            model_or_endpoint: format!("tts_scene_{:03}", idx + 1),
+                            input_tokens: 0,
+                            cached_tokens: 0,
+                            output_tokens: 0,
+                            units: tts.characters as f64,
+                            cost_usd: tts.estimated_cost_usd,
+                        })
+                        .await?;
+                        scene_files.push(scene_path);
+                    }
+                    if !scene_files.is_empty() {
+                        let raw_master = audio_dir.join("master_raw.mp3");
+                        concat_audio_files(&scene_files, &raw_master).await?;
+                        let _ = normalize_loudnorm_two_pass(
+                            &raw_master,
+                            &normalized_path,
+                            channel.audio.target_lufs,
+                        )
+                        .await?;
+                    }
+                } else if self.dry_run {
+                    for (idx, block) in metrics.blocks.iter().enumerate() {
+                        total_chars += block.chars().count();
+                        let scene_path = audio_dir.join(format!("scene_{:03}.mp3", idx + 1));
+                        std::fs::write(&scene_path, format!("DRY_RUN_AUDIO_{:03}", idx + 1))?;
+                        scene_files.push(scene_path);
+                    }
+                    std::fs::write(&preview_path, b"DRY_RUN_PREVIEW_MP3")?;
+                    std::fs::write(&normalized_path, b"DRY_RUN_LOUDNORM_MASTER")?;
+                    self.record_and_emit_usage(NewUsageEntry {
+                        job_id: job.id.clone(),
+                        channel_slug: channel.slug.clone(),
+                        stage: agent.id.clone(),
+                        provider: "dry_run".to_string(),
+                        model_or_endpoint: "elevenlabs_tts".to_string(),
+                        input_tokens: 0,
+                        cached_tokens: 0,
+                        output_tokens: 0,
+                        units: total_chars as f64,
+                        cost_usd: 0.0,
+                    })
+                    .await?;
+                } else {
+                    return Err(AppError::Config(
+                        "ELEVENLABS_API_KEY não configurada para geração de áudio (ou ative Dry-Run)".into(),
+                    ));
+                }
+
+                let body = format!(
+                    "# Manifesto de Áudio — {}\n\n\
+                     - **Blocos narrados:** {}\n\
+                     - **Palavras contadas:** {}\n\
+                     - **Duração estimada:** {:.1}s ({} WPM)\n\
+                     - **Caracteres sintetizados:** {}\n\
+                     - **Custo estimado:** ${:.4}\n\
+                     - **Prévia:** `{}`\n\
+                     - **Áudio Master:** `{}`\n",
+                    job.topic,
+                    scene_files.len(),
+                    metrics.word_count,
+                    metrics.estimated_duration_secs,
+                    metrics.wpm_target,
+                    total_chars,
+                    total_cost,
+                    preview_path.to_string_lossy(),
+                    normalized_path.to_string_lossy()
+                );
+
+                self.inner
+                    .context_manager
+                    .record_exchange(&work_dir, &job.id, &agent.id, 0, script_text.len(), body.len())
+                    .await?;
+
+                let (out_path, bytes) = FileBus::write_agent_output(
+                    &work_dir,
+                    &job.id,
+                    &channel.slug,
+                    agent,
+                    &body,
+                    &allowed_skill_ids,
+                    None,
+                    Some(if self.dry_run { "dry_run" } else { "elevenlabs" }),
+                )?;
+
+                self.emit(PipelineEvent::FileHandoff {
+                    job_id: job.id.clone(),
+                    channel_slug: channel.slug.clone(),
+                    from_agent: agent.id.clone(),
+                    to_agents: agent.handoff_to.clone(),
+                    filename: agent.output_file.clone(),
+                    bytes,
+                    timestamp: Utc::now(),
+                });
+
+                Ok(out_path)
+            }
+
+            AgentKind::Thumbnail => {
+                let overlay = pick_headline_from_inputs(&input_files, &job.topic);
+                let opts = ThumbOptions {
+                    overlay_text: Some(overlay.clone()),
+                    badge_text: Some(channel.name.to_uppercase()),
+                    ..Default::default()
+                };
+                let wd = work_dir.clone();
+                let thumb_out = tokio::task::spawn_blocking(move || generate_thumbnail(&wd, &opts))
+                    .await
+                    .map_err(|e| AppError::Worker {
+                        worker: "thumb_native".to_string(),
+                        message: format!("Falha na task thumb_native: {e}"),
+                    })??;
+
+                let body = format!(
+                    "# Thumbnail Gerada — {}\n\n\
+                     - **Texto de capa:** {}\n\
+                     - **Arquivos gerados:**\n{}\n",
+                    job.topic,
+                    overlay,
+                    thumb_out
+                        .artifacts
+                        .iter()
+                        .map(|a| format!("  - `{a}`"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+
+                self.inner
+                    .context_manager
+                    .record_exchange(&work_dir, &job.id, &agent.id, 0, 0, body.len())
+                    .await?;
+
+                let (out_path, bytes) = FileBus::write_agent_output(
+                    &work_dir,
+                    &job.id,
+                    &channel.slug,
+                    agent,
+                    &body,
+                    &allowed_skill_ids,
+                    None,
+                    Some("thumb_native"),
+                )?;
+
+                self.emit(PipelineEvent::FileHandoff {
+                    job_id: job.id.clone(),
+                    channel_slug: channel.slug.clone(),
+                    from_agent: agent.id.clone(),
+                    to_agents: agent.handoff_to.clone(),
+                    filename: agent.output_file.clone(),
+                    bytes,
+                    timestamp: Utc::now(),
+                });
+
+                Ok(out_path)
+            }
+
+            AgentKind::VideoRender => {
+                let wd = work_dir.clone();
+                let flow_out = tokio::task::spawn_blocking(move || {
+                    generate_flow_manifest(&wd, &FlowOptions::default())
+                })
+                .await
+                .map_err(|e| AppError::Worker {
+                    worker: "flow_native".to_string(),
+                    message: format!("Falha na task flow_native: {e}"),
+                })??;
+
+                let render_out = run_blender_render(
+                    &work_dir,
+                    &BlenderOptions {
+                        mode: RenderProfile::Final,
+                        blend_file: None,
+                        fps: 24,
+                    },
+                )
+                .await?;
+
+                let master_audio = work_dir.join("audio").join("master_loudnorm.wav");
+                let rendered_video = render_out
+                    .artifacts
+                    .iter()
+                    .map(PathBuf::from)
+                    .find(|p| is_video_path(p) && is_non_empty_file(p));
+
+                let mut final_video = rendered_video
+                    .clone()
+                    .unwrap_or_else(|| work_dir.join("renders").join("final").join("final_video.mp4"));
+
+                if !self.dry_run {
+                    if let (Some(v), true) = (&rendered_video, is_non_empty_file(&master_audio)) {
+                        let muxed = work_dir.join("renders").join("final").join("final_muxed.mp4");
+                        mux_video_and_audio(v, &master_audio, &muxed).await?;
+                        final_video = muxed;
+                    }
+                } else {
+                    if let Some(parent) = final_video.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if !final_video.exists() {
+                        std::fs::write(&final_video, b"DRY_RUN_FINAL_VIDEO_MP4")?;
                     }
                 }
+
+                let body = format!(
+                    "# Plano & Renderização Final — {}\n\n\
+                     - **Manifesto de cenas:** `{}`\n\
+                     - **Saída de vídeo:** `{}`\n\
+                     - **Artefatos do render:**\n{}\n",
+                    job.topic,
+                    flow_out.artifacts.first().map(String::as_str).unwrap_or("-"),
+                    final_video.to_string_lossy(),
+                    render_out
+                        .artifacts
+                        .iter()
+                        .map(|a| format!("  - `{a}`"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+
+                self.inner
+                    .context_manager
+                    .record_exchange(&work_dir, &job.id, &agent.id, 0, 0, body.len())
+                    .await?;
+
+                let (out_path, bytes) = FileBus::write_agent_output(
+                    &work_dir,
+                    &job.id,
+                    &channel.slug,
+                    agent,
+                    &body,
+                    &allowed_skill_ids,
+                    None,
+                    Some("video_render"),
+                )?;
+
+                self.emit(PipelineEvent::FileHandoff {
+                    job_id: job.id.clone(),
+                    channel_slug: channel.slug.clone(),
+                    from_agent: agent.id.clone(),
+                    to_agents: agent.handoff_to.clone(),
+                    filename: agent.output_file.clone(),
+                    bytes,
+                    timestamp: Utc::now(),
+                });
+
+                Ok(out_path)
             }
         }
-
-        let manifest_local = delivery_dir.join("delivery_manifest.json");
-        let delivery_manifest = json!({
-            "job_id": job.id,
-            "channel_slug": channel.slug,
-            "title": title,
-            "description": description,
-            "video_path": video_path,
-            "thumbnail_path": thumbnail_path,
-            "license": channel.license_type,
-            "local_files": copied_local,
-            "created_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&manifest_local, &delivery_manifest)?;
-
-        // Copy to channel.drive_dir if accessible/writable
-        let drive_sync = try_sync_to_drive(&channel.drive_dir, &job.id, &delivery_dir);
-
-        // Enqueue YouTube upload in Oráculo if configured (and not dry_run)
-        let oraculo_result = if !self.dry_run && self.clients().oraculo.is_configured() {
-            let payload = YoutubeUploadPayload {
-                job_id: job.id.clone(),
-                channel_slug: channel.slug.clone(),
-                title: title.clone(),
-                description: description.clone(),
-                video_path: video_path.clone(),
-                thumbnail_path: thumbnail_path.clone(),
-                license: channel.license_type.clone(),
-            };
-            let resp = self
-                .clients()
-                .oraculo
-                .enqueue_youtube_upload(&payload)
-                .await?;
-            json!({
-                "enqueued": true,
-                "response": resp,
-            })
-        } else {
-            json!({
-                "enqueued": false,
-                "reason": if self.dry_run {
-                    "dry_run ativo"
-                } else {
-                    "ORACULO_API_KEY não configurada"
-                }
-            })
-        };
-
-        let out_path = work_dir.join(StageId::Publish.artifact_filename());
-        let payload = json!({
-            "stage": StageId::Publish.as_str(),
-            "title": title,
-            "video_path": video_path,
-            "thumbnail_path": thumbnail_path,
-            "local_delivery_dir": delivery_dir.to_string_lossy(),
-            "drive_sync": drive_sync,
-            "oraculo_upload": oraculo_result,
-            "dry_run": self.dry_run,
-            "delivered_at": Utc::now().to_rfc3339(),
-        });
-        write_json_pretty(&out_path, &payload)?;
-        Ok(out_path)
     }
 
-    // -------------------------------------------------------------------------
-    // Helpers
-    // -------------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
-    async fn complete_llm_stage(
+    async fn complete_llm_agent(
         &self,
         job: &JobRow,
         channel: &ChannelConfig,
-        stage: StageId,
+        agent: &AgentDefinition,
         model: &str,
         compiled: &CompiledPrompt,
         images: Vec<VisionImage>,
-        max_tokens: u32,
-        temperature: Option<f32>,
+        session_id: Option<String>,
         dry_run_response: &str,
     ) -> Result<LlmResponse> {
         if !self.dry_run && self.clients().llm.is_configured() {
@@ -1892,14 +1466,15 @@ impl PipelineRunner {
                 system_cached_prefix: compiled.system_cached_prefix.clone(),
                 user_message: compiled.user_message.clone(),
                 images,
-                max_tokens,
-                temperature,
+                max_tokens: agent.max_tokens.max(256),
+                temperature: agent.temperature,
+                session_id,
             };
             let resp = self.clients().llm.complete(&req).await?;
             self.record_and_emit_usage(NewUsageEntry {
                 job_id: job.id.clone(),
                 channel_slug: channel.slug.clone(),
-                stage: stage.as_str().to_string(),
+                stage: agent.id.clone(),
                 provider: resp.provider.clone(),
                 model_or_endpoint: resp.model.clone(),
                 input_tokens: resp.input_tokens,
@@ -1919,7 +1494,7 @@ impl PipelineRunner {
             self.record_and_emit_usage(NewUsageEntry {
                 job_id: job.id.clone(),
                 channel_slug: channel.slug.clone(),
-                stage: stage.as_str().to_string(),
+                stage: agent.id.clone(),
                 provider: "dry_run".to_string(),
                 model_or_endpoint: model.to_string(),
                 input_tokens: approx_in,
@@ -1941,93 +1516,10 @@ impl PipelineRunner {
             })
         } else {
             Err(AppError::Config(format!(
-                "Nenhum provedor LLM configurado para executar '{}' (modelo '{}'). Configure ANTHROPIC_API_KEY/OPENAI_API_KEY ou use --dry-run.",
-                stage, model
+                "Nenhum provedor LLM configurado para executar o agente '{}' (modelo '{}'). Configure uma chave na aba Integrações ou ative Dry-Run.",
+                agent.name, model
             )))
         }
-    }
-
-    async fn run_optional_python_worker(
-        &self,
-        job: &JobRow,
-        channel: &ChannelConfig,
-        stage: StageId,
-        script_rel: &str,
-        work_dir: &Path,
-        extra_args: &[String],
-    ) -> Result<WorkerOutput> {
-        let script_path = self.resolve_worker_script(channel, script_rel);
-        if script_path.exists() {
-            debug!(
-                job_id = %job.id,
-                stage = %stage,
-                script = %script_path.display(),
-                "Executando worker Python"
-            );
-            let output = run_python_worker(
-                &self.runtime().python_bin,
-                &script_path,
-                work_dir,
-                extra_args,
-            )
-            .await?;
-            self.emit(PipelineEvent::WorkerLog {
-                job_id: job.id.clone(),
-                stage: stage.as_str().to_string(),
-                worker: script_rel.to_string(),
-                message: output
-                    .message
-                    .clone()
-                    .unwrap_or_else(|| format!("status={} artifacts={}", output.status, output.artifacts.len())),
-                timestamp: Utc::now(),
-            });
-            Ok(output)
-        } else if self.dry_run {
-            let msg = format!(
-                "Worker '{}' não encontrado em '{}' — usando saída sintética (dry-run)",
-                script_rel,
-                script_path.display()
-            );
-            self.emit(PipelineEvent::WorkerLog {
-                job_id: job.id.clone(),
-                stage: stage.as_str().to_string(),
-                worker: script_rel.to_string(),
-                message: msg.clone(),
-                timestamp: Utc::now(),
-            });
-            Ok(WorkerOutput {
-                status: "ok_dry_run".to_string(),
-                artifacts: Vec::new(),
-                metrics: json!({ "dry_run": true, "script": script_rel, "args": extra_args }),
-                message: Some(msg),
-            })
-        } else {
-            Err(AppError::Worker {
-                worker: script_rel.to_string(),
-                message: format!("Script worker não encontrado em '{}'", script_path.display()),
-            })
-        }
-    }
-
-    fn resolve_worker_script(&self, channel: &ChannelConfig, script_rel: &str) -> PathBuf {
-        let raw = PathBuf::from(script_rel);
-        if raw.is_absolute() && raw.exists() {
-            return raw;
-        }
-        let in_channel = channel.base_dir.join(script_rel);
-        if in_channel.exists() {
-            return in_channel;
-        }
-        if raw.exists() {
-            return raw;
-        }
-        if let Some(parent) = self.inner.runtime.channels_dir.parent() {
-            let in_root = parent.join(script_rel);
-            if in_root.exists() {
-                return in_root;
-            }
-        }
-        raw
     }
 
     async fn record_and_emit_usage(&self, entry: NewUsageEntry) -> Result<()> {
@@ -2048,6 +1540,104 @@ impl PipelineRunner {
     }
 }
 
+fn build_generic_synthetic_output(
+    channel: &ChannelConfig,
+    job: &JobRow,
+    agent: &AgentDefinition,
+    allowed_skills: &[String],
+    input_files: &[BusInputFile],
+) -> String {
+    let skills_txt = if allowed_skills.is_empty() {
+        "nenhuma skill vinculada".to_string()
+    } else {
+        allowed_skills.join(", ")
+    };
+    let inputs_txt = if input_files.is_empty() {
+        "nenhum arquivo de entrada".to_string()
+    } else {
+        input_files
+            .iter()
+            .map(|f| f.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if agent.id.contains("roteir") || agent.output_file.contains("roteiro") {
+        format!(
+            "# Roteiro — {}\n\n\
+             > Canal: {} | Skills aplicadas: {} | Lido de: {}\n\n\
+             [CENA 01 - Gancho Inicial]\n\
+             Imagine descobrir em poucos segundos por que '{}' muda completamente a forma como entendemos esse tema. Vamos direto ao ponto principal sem rodeios.\n\n\
+             [CENA 02 - Desenvolvimento Principal]\n\
+             Ao analisar os dados levantados para o canal {}, fica claro como cada etapa se conecta de maneira prática e envolvente.\n\n\
+             [CENA 03 - Conclusão]\n\
+             Com esses pontos organizados, fechamos a narrativa com clareza para o público aplicar ou refletir sobre o próximo passo.\n",
+            job.topic, channel.name, skills_txt, inputs_txt, job.topic, channel.name
+        )
+    } else {
+        format!(
+            "# {} — {}\n\n\
+             - **Canal:** {} (`{}`)\n\
+             - **Agente:** {} (`{}`)\n\
+             - **Arquivos lidos (`bus/`):** {}\n\
+             - **Skills autorizadas aplicadas:** {}\n\n\
+             ## Entrega Estruturada\n\n\
+             Conteúdo gerado em modo Dry-Run para o tema **{}**, seguindo as instruções configuradas do agente.\n",
+            agent.name,
+            job.topic,
+            channel.name,
+            channel.slug,
+            agent.name,
+            agent.id,
+            inputs_txt,
+            skills_txt,
+            job.topic
+        )
+    }
+}
+
+fn extract_first_url_from_inputs(inputs: &[BusInputFile]) -> Option<String> {
+    for f in inputs {
+        for word in f.content.split_whitespace() {
+            let trimmed = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ','));
+            if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn pick_script_text_from_inputs(inputs: &[BusInputFile], fallback_topic: &str) -> String {
+    if let Some(script) = inputs
+        .iter()
+        .find(|f| f.filename != BRIEF_FILENAME && !f.content.trim().is_empty())
+    {
+        return script.content.clone();
+    }
+    if let Some(first) = inputs.iter().find(|f| !f.content.trim().is_empty()) {
+        return first.content.clone();
+    }
+    format!("[CENA 01]\nApresentação sobre {fallback_topic}.")
+}
+
+fn pick_headline_from_inputs(inputs: &[BusInputFile], fallback_topic: &str) -> String {
+    for f in inputs {
+        if f.filename != BRIEF_FILENAME {
+            for line in f.content.lines() {
+                let clean = line.trim().trim_start_matches(['#', '-', '*', ' ']).trim();
+                if clean.len() >= 4 && clean.len() <= 48 {
+                    return clean.to_string();
+                }
+            }
+        }
+    }
+    fallback_topic
+        .chars()
+        .take(36)
+        .collect::<String>()
+}
+
 fn is_retryable_error(err: &AppError) -> bool {
     matches!(
         err,
@@ -2060,8 +1650,8 @@ fn is_retryable_error(err: &AppError) -> bool {
     )
 }
 
-fn read_retry_note(work_dir: &Path, stage: StageId) -> Option<String> {
-    let path = work_dir.join(format!("{}_retry_note.txt", stage.as_str()));
+fn read_retry_note(work_dir: &Path, agent_id: &str) -> Option<String> {
+    let path = work_dir.join(format!("{agent_id}_retry_note.txt"));
     std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
@@ -2075,83 +1665,6 @@ fn write_json_pretty(path: &Path, value: &Value) -> Result<()> {
     let serialized = serde_json::to_string_pretty(value)?;
     std::fs::write(path, serialized)?;
     Ok(())
-}
-
-fn read_json_if_exists(path: &Path) -> Option<Value> {
-    if !path.exists() {
-        return None;
-    }
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn extract_topic_from_ideas(work_dir: &Path) -> Option<String> {
-    let doc = read_json_if_exists(&work_dir.join(StageId::Ideation.artifact_filename()))?;
-    doc.get("chosen_topic")
-        .or_else(|| doc.pointer("/result/ideas/0/topic"))
-        .or_else(|| doc.pointer("/result/ideas/0/title"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn extract_source_url_from_ideas(work_dir: &Path) -> Option<String> {
-    let doc = read_json_if_exists(&work_dir.join(StageId::Ideation.artifact_filename()))?;
-    doc.get("source_url")
-        .or_else(|| doc.pointer("/result/ideas/0/source_url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn read_master_audio_path(work_dir: &Path) -> Option<PathBuf> {
-    let doc = read_json_if_exists(&work_dir.join(StageId::AudioMaster.artifact_filename()))?;
-    doc.get("master_audio_path")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-}
-
-fn parse_json_from_llm(text: &str) -> Option<Value> {
-    let trimmed = text.trim();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        return Some(val);
-    }
-
-    // Handle ```json ... ``` fenced blocks
-    if let Some(start_fence) = trimmed.find("```") {
-        let after_fence = &trimmed[start_fence + 3..];
-        let after_lang = after_fence
-            .find('\n')
-            .map(|idx| &after_fence[idx + 1..])
-            .unwrap_or(after_fence);
-        if let Some(end_fence) = after_lang.rfind("```") {
-            let inner = after_lang[..end_fence].trim();
-            if let Ok(val) = serde_json::from_str::<Value>(inner) {
-                return Some(val);
-            }
-        }
-    }
-
-    // Fallback: slice between outermost `{` and `}`
-    let first_brace = trimmed.find('{')?;
-    let last_brace = trimmed.rfind('}')?;
-    if first_brace < last_brace {
-        serde_json::from_str::<Value>(&trimmed[first_brace..=last_brace]).ok()
-    } else {
-        None
-    }
-}
-
-fn is_image_path(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "webp")
-    )
 }
 
 fn is_video_path(path: &Path) -> bool {
@@ -2203,121 +1716,23 @@ fn read_preview(path: &Path, max_chars: usize) -> Option<String> {
     Some(truncate_chars(&text, max_chars))
 }
 
-fn try_sync_to_drive(drive_dir: &str, job_id: &str, local_delivery_dir: &Path) -> Value {
-    let trimmed = drive_dir.trim();
-    if trimmed.is_empty() {
-        return json!({
-            "synced": false,
-            "reason": "drive_dir não configurado; pacote mantido em delivery/ local"
-        });
-    }
-
-    let drive_root = Path::new(trimmed);
-    if !drive_root.exists() {
-        return json!({
-            "synced": false,
-            "target_dir": trimmed,
-            "reason": "Diretório drive_dir indisponível neste host; pacote mantido em delivery/ local"
-        });
-    }
-
-    let target = drive_root.join(job_id);
-    if let Err(err) = std::fs::create_dir_all(&target) {
-        return json!({
-            "synced": false,
-            "target_dir": target.to_string_lossy(),
-            "reason": format!("Sem permissão de escrita em drive_dir: {err}")
-        });
-    }
-
-    let mut copied = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(local_delivery_dir) {
-        for entry in entries.flatten() {
-            let src = entry.path();
-            if src.is_file() {
-                if let Some(name) = src.file_name() {
-                    let dst = target.join(name);
-                    if std::fs::copy(&src, &dst).is_ok() {
-                        copied.push(dst.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    json!({
-        "synced": true,
-        "target_dir": target.to_string_lossy(),
-        "copied_files": copied,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    async fn setup_test_runner() -> (TempDir, PipelineRunner) {
+    async fn setup_generic_runner() -> (TempDir, PipelineRunner) {
         let tmp = TempDir::new().unwrap();
         let channels_dir = tmp.path().join("channels");
+        let skills_dir = tmp.path().join("skills");
         let jobs_dir = tmp.path().join("jobs");
-        let ch_dir = channels_dir.join("scp-pov");
-        let skills_dir = ch_dir.join("skills");
+        std::fs::create_dir_all(&channels_dir).unwrap();
         std::fs::create_dir_all(&skills_dir).unwrap();
         std::fs::create_dir_all(&jobs_dir).unwrap();
 
-        let drive_dir = tmp.path().join("drive_mock");
-        std::fs::create_dir_all(&drive_dir).unwrap();
-
-        let manifest = format!(
-            r#"slug: scp-pov
-name: POV SCP
-drive_dir: "{}"
-license_type: CC BY-SA 3.0
-wpm_target: 145
-max_job_cost_usd: 4.50
-daily_budget_usd: 15.0
-models:
-  ideation: claude-sonnet-4-6
-  dossier: claude-sonnet-4-6
-  script: claude-opus-4-6
-  risk_check: claude-haiku-4-5
-  vision_filter: claude-haiku-4-5
-  metadata: claude-haiku-4-5
-  learning: claude-haiku-4-5
-ingestion:
-  firecrawl_url: http://localhost:3002/v2/scrape
-  firecrawl_max_age_ms: 172800000
-audio:
-  provider: elevenlabs
-  voice_id: test_voice
-  target_lufs: -14.0
-  preview_blocks: 1
-visual:
-  engine: blender_hyperframes
-  worker_script: workers/blender_scp.py
-  thumb_script: workers/thumb_pil.py
-  flow_script: workers/flow_playwright.py
-  vision_max_px: 512
-  enable_fanart_scraper: true
-checkpoints:
-  - ideation
-  - script_and_risk
-  - voice_preview
-  - thumbs
-  - stills_preview
-"#,
-            drive_dir.to_string_lossy()
-        );
-        std::fs::write(ch_dir.join("channel.yaml"), manifest).unwrap();
-        std::fs::write(skills_dir.join("ideation.md"), "# Ideation\nProponha 3 temas.").unwrap();
-        std::fs::write(skills_dir.join("research.md"), "# Research\nMarque [A] e [I].").unwrap();
-        std::fs::write(skills_dir.join("script.md"), "# Script\nEscreva em primeira pessoa.").unwrap();
-        std::fs::write(skills_dir.join("monetization.md"), "# Monetization\nVerifique risco.").unwrap();
-        std::fs::write(skills_dir.join("pitfalls.md"), "# Pitfalls\n- Evitar introduções genéricas.\n").unwrap();
-
         let mut runtime = RuntimeConfig::from_env();
         runtime.channels_dir = channels_dir;
+        runtime.skills_dir = skills_dir;
         runtime.jobs_dir = jobs_dir;
         runtime.anthropic_api_key = None;
         runtime.openai_api_key = None;
@@ -2330,72 +1745,128 @@ checkpoints:
         let (event_tx, _) = broadcast::channel::<PipelineEvent>(256);
 
         let runner = PipelineRunner::new(db, runtime, clients, event_tx).with_dry_run(true);
-        runner.sync_channels().await.unwrap();
+
+        // Criar skills globais e por canal
+        runner
+            .save_skill(
+                &SkillScope::Global,
+                "pesquisa-estruturada",
+                "Pesquisa Estruturada",
+                "pesquisa",
+                "Organiza dados",
+                "Organize o briefing em tópicos verificáveis.",
+            )
+            .unwrap();
+        runner
+            .save_skill(
+                &SkillScope::Global,
+                "roteiro-alta-retencao",
+                "Roteiro Alta Retenção",
+                "roteiro",
+                "Escreve roteiro",
+                "Use gancho forte nos primeiros 15s.",
+            )
+            .unwrap();
+        runner
+            .save_skill(
+                &SkillScope::Global,
+                "seo-youtube",
+                "SEO YouTube",
+                "seo",
+                "Metadados",
+                "Crie 3 títulos e tags.",
+            )
+            .unwrap();
+
+        runner
+            .create_channel(CreateChannelInput {
+                name: "Canal Tech Didático".into(),
+                slug: Some("tech-didatico".into()),
+                description: Some("Explicações visuais sobre computação e ciência.".into()),
+                language: Some("pt-BR".into()),
+                daily_budget_usd: Some(15.0),
+                max_job_cost_usd: Some(4.5),
+                default_model: Some("claude-sonnet-4-6".into()),
+            })
+            .await
+            .unwrap();
 
         (tmp, runner)
     }
 
     #[tokio::test]
-    async fn full_dry_run_pipeline_executes_parallel_5a_5b_5c_and_completes() {
-        let (_tmp, runner) = setup_test_runner().await;
+    async fn full_cycle_communicates_via_files_enforces_skill_access_and_clears_context() {
+        let (_tmp, runner) = setup_generic_runner().await;
+        let mut rx = runner.subscribe_events();
 
-        // Create discovery job (no topic -> starts at Ideation)
+        // Criar canal customizado com skill exclusiva para um único agente
+        runner
+            .save_skill(
+                &SkillScope::Channel("tech-didatico".into()),
+                "segredo-visual",
+                "Direção Visual Minimalista",
+                "visual",
+                "Guia visual exclusivo",
+                "Use paleta minimalista de alto contraste.",
+            )
+            .unwrap();
+
+        let mut agents = runner.list_channel_agents("tech-didatico").unwrap();
+        assert_eq!(agents.len(), 4);
+        // Dar acesso à skill `segredo-visual` SOMENTE ao diretor_visual
+        agents[2].allowed_skills = vec!["channel:tech-didatico:segredo-visual".into()];
+        runner.save_channel_agents("tech-didatico", &agents).unwrap();
+
+        // Iniciar Ciclo 1
         let job = runner
             .create_job(CreateJobRequest {
-                channel_slug: "scp-pov".into(),
-                topic: None,
+                channel_slug: "tech-didatico".into(),
+                topic: Some("Como funciona uma CPU moderna".into()),
+                brief: Some("Explicar ciclos de clock e pipeline de instruções.".into()),
                 source_url: None,
                 auto_run: Some(false),
             })
             .await
             .unwrap();
 
-        // Run -> pauses at Ideation checkpoint
+        assert_eq!(job.context_cleared, 0);
+
+        // Executa pesquisador -> roteirista (pausa no checkpoint `roteirista`)
         let job = runner.run_job(&job.id).await.unwrap();
         assert_eq!(job.status, "waiting_approval");
+        assert_eq!(job.context_cleared, 0);
+
+        // Durante o ciclo ativo, sessões existem em memória e em disco
+        let work_dir = PathBuf::from(&job.work_dir);
+        assert!(work_dir.join("sessions/pesquisador.context.json").is_file());
+        assert!(work_dir.join("sessions/roteirista.context.json").is_file());
         assert_eq!(
-            runner
-                .db()
-                .get_job_stage(&job.id, StageId::Ideation)
-                .await
-                .unwrap()
-                .status,
-            "waiting_approval"
+            runner.context_manager().active_count_for_cycle(&job.id).await,
+            2
         );
 
-        // Approve Ideation with chosen topic -> runs IngestDossier + ScriptAndRisk -> pauses at ScriptAndRisk
-        let job = runner
-            .approve_stage(
-                &job.id,
-                StageId::Ideation,
-                ApproveStageRequest {
-                    chosen_topic: Some("SCP-3008".into()),
-                    chosen_source_url: Some("https://scp-wiki.wikidot.com/scp-3008".into()),
-                    auto_continue: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
+        // Validar estrita isolação de skills gravada no envelope dos arquivos `bus/`
+        let detail_mid = runner.get_job_detail(&job.id).await.unwrap();
+        let pesquisa_bus = detail_mid
+            .bus_files
+            .iter()
+            .find(|f| f.filename == "01_pesquisa.md")
             .unwrap();
-        assert_eq!(job.topic, "SCP-3008");
-        assert_eq!(job.status, "waiting_approval");
+        assert_eq!(pesquisa_bus.from_agent.as_deref(), Some("pesquisador"));
         assert_eq!(
-            runner
-                .db()
-                .get_job_stage(&job.id, StageId::ScriptAndRisk)
-                .await
-                .unwrap()
-                .status,
-            "waiting_approval"
+            pesquisa_bus.skills_used,
+            vec!["global:pesquisa-estruturada".to_string()]
         );
 
-        // Approve ScriptAndRisk with edited script -> runs VoicePreview -> pauses at VoicePreview
+        // Aprovar roteiro editado -> executa diretor_visual + seo_empacotamento em paralelo -> pausa em `seo_empacotamento`
         let job = runner
             .approve_stage(
                 &job.id,
-                StageId::ScriptAndRisk,
+                "roteirista",
                 ApproveStageRequest {
-                    edited_content: Some("[CENA 01]\nTexto revisado pelo operador.\n\n[CENA 02]\nContinuação revisada.".into()),
+                    edited_content: Some(
+                        "[CENA 01]\nTexto revisado pelo operador para a CPU.\n".into(),
+                    ),
                     auto_continue: Some(true),
                     ..Default::default()
                 },
@@ -2406,50 +1877,27 @@ checkpoints:
         assert_eq!(
             runner
                 .db()
-                .get_job_stage(&job.id, StageId::VoicePreview)
+                .get_job_stage(&job.id, "diretor_visual")
                 .await
                 .unwrap()
                 .status,
-            "waiting_approval"
-        );
-
-        // Approve VoicePreview -> executes 5A (AudioMaster), 5B (Thumbs), 5C (Metadata) in parallel!
-        // AudioMaster & Metadata auto-approve; Thumbs pauses at checkpoint.
-        let job = runner
-            .approve_stage(
-                &job.id,
-                StageId::VoicePreview,
-                ApproveStageRequest {
-                    auto_continue: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(job.status, "waiting_approval");
-        assert_eq!(
-            runner.db().get_job_stage(&job.id, StageId::AudioMaster).await.unwrap().status,
             "approved"
         );
         assert_eq!(
-            runner.db().get_job_stage(&job.id, StageId::Metadata).await.unwrap().status,
-            "approved"
-        );
-        assert_eq!(
-            runner.db().get_job_stage(&job.id, StageId::Thumbs).await.unwrap().status,
+            runner
+                .db()
+                .get_job_stage(&job.id, "seo_empacotamento")
+                .await
+                .unwrap()
+                .status,
             "waiting_approval"
         );
-        // StillsPreview must still be pending until Thumbs is approved
-        assert_eq!(
-            runner.db().get_job_stage(&job.id, StageId::StillsPreview).await.unwrap().status,
-            "pending"
-        );
 
-        // Approve Thumbs -> runs StillsPreview -> pauses at StillsPreview checkpoint
+        // Aprovar `seo_empacotamento` -> ciclo completo -> LIMPEZA AUTOMÁTICA GARANTIDA DE CONTEXTO!
         let job = runner
             .approve_stage(
                 &job.id,
-                StageId::Thumbs,
+                "seo_empacotamento",
                 ApproveStageRequest {
                     auto_continue: Some(true),
                     ..Default::default()
@@ -2457,56 +1905,101 @@ checkpoints:
             )
             .await
             .unwrap();
-        assert_eq!(job.status, "waiting_approval");
-        assert_eq!(
-            runner.db().get_job_stage(&job.id, StageId::StillsPreview).await.unwrap().status,
-            "waiting_approval"
-        );
 
-        // Approve StillsPreview -> runs FinalRender + Publish -> Completed!
-        let job = runner
-            .approve_stage(
-                &job.id,
-                StageId::StillsPreview,
-                ApproveStageRequest {
-                    auto_continue: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
         assert_eq!(job.status, "completed");
+        assert_eq!(job.context_cleared, 1);
+        assert!(job.context_cleared_at.is_some());
 
-        let detail = runner.get_job_detail(&job.id).await.unwrap();
-        assert_eq!(detail.stages.len(), StageId::ALL.len());
-        assert!(detail.artifacts.iter().all(|a| a.exists));
-        assert!(!detail.cost_breakdown.is_empty());
+        // Zero contextos ativos em memória e zero arquivos em `sessions/`
+        assert_eq!(
+            runner.context_manager().active_count_for_cycle(&job.id).await,
+            0
+        );
+        let sessions_remaining = std::fs::read_dir(work_dir.join("sessions"))
+            .unwrap()
+            .count();
+        assert_eq!(sessions_remaining, 0);
+
+        let detail_final = runner.get_job_detail(&job.id).await.unwrap();
+        let cleanup = detail_final
+            .context_cleanup
+            .expect("context_cleanup.json deve existir ao fim do ciclo");
+        assert!(cleanup.all_contexts_clean);
+        assert_eq!(cleanup.remaining_active_contexts, 0);
+        assert_eq!(cleanup.remaining_session_files, 0);
+        assert_eq!(cleanup.agents_cleared.len(), 4);
+
+        // Todos os 5 arquivos no barramento (00_brief + 4 entregas)
+        assert_eq!(detail_final.bus_files.len(), 5);
+        let visual_file = detail_final
+            .bus_files
+            .iter()
+            .find(|f| f.filename == "03_plano_visual.md")
+            .unwrap();
+        assert_eq!(
+            visual_file.skills_used,
+            vec!["channel:tech-didatico:segredo-visual".to_string()]
+        );
+        let seo_file = detail_final
+            .bus_files
+            .iter()
+            .find(|f| f.filename == "04_seo_metadados.md")
+            .unwrap();
+        assert_eq!(seo_file.skills_used, vec!["global:seo-youtube".to_string()]);
+
+        // Evento CycleContextCleared emitido
+        let mut saw_clear_event = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let PipelineEvent::CycleContextCleared { cleared_agents, .. } = ev {
+                assert_eq!(cleared_agents.len(), 4);
+                saw_clear_event = true;
+            }
+        }
+        assert!(saw_clear_event);
+
+        // Ciclo 2 no mesmo canal começa completamente isolado
+        let job2 = runner
+            .create_job(CreateJobRequest {
+                channel_slug: "tech-didatico".into(),
+                topic: Some("Como funciona memória SSD".into()),
+                brief: Some("Explicar células NAND.".into()),
+                source_url: None,
+                auto_run: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_ne!(job.id, job2.id);
+        let detail2 = runner.get_job_detail(&job2.id).await.unwrap();
+        assert_eq!(detail2.bus_files.len(), 1);
+        assert_eq!(detail2.bus_files[0].filename, "00_brief.md");
+        assert!(detail2.bus_files[0].preview.contains("memória SSD"));
+        assert!(!detail2.bus_files[0].preview.contains("CPU moderna"));
     }
 
     #[tokio::test]
-    async fn budget_circuit_breaker_pauses_paid_stage_without_executing() {
-        let (_tmp, runner) = setup_test_runner().await;
+    async fn budget_circuit_breaker_pauses_paid_agent_without_executing() {
+        let (_tmp, runner) = setup_generic_runner().await;
         let mut rx = runner.subscribe_events();
 
         let job = runner
             .create_job(CreateJobRequest {
-                channel_slug: "scp-pov".into(),
-                topic: Some("SCP-173".into()),
+                channel_slug: "tech-didatico".into(),
+                topic: Some("Tema com orçamento estourado".into()),
+                brief: None,
                 source_url: None,
                 auto_run: Some(false),
             })
             .await
             .unwrap();
 
-        // Simulate cost already >= max_job_cost_usd (4.50)
         runner
             .db()
             .record_usage(&NewUsageEntry {
                 job_id: job.id.clone(),
-                channel_slug: "scp-pov".into(),
-                stage: "ideation".into(),
+                channel_slug: "tech-didatico".into(),
+                stage: "setup".into(),
                 provider: "anthropic".into(),
-                model_or_endpoint: "claude-opus-4-6".into(),
+                model_or_endpoint: "claude-sonnet-4-6".into(),
                 input_tokens: 10000,
                 cached_tokens: 0,
                 output_tokens: 5000,
@@ -2519,20 +2012,19 @@ checkpoints:
         let updated = runner.run_job(&job.id).await.unwrap();
         assert_eq!(updated.status, "waiting_approval");
 
-        let ingest_stage = runner
+        let first_agent = runner
             .db()
-            .get_job_stage(&job.id, StageId::IngestDossier)
+            .get_job_stage(&job.id, "pesquisador")
             .await
             .unwrap();
-        assert_eq!(ingest_stage.status, "waiting_approval");
-        assert_eq!(ingest_stage.attempts, 0); // Did not execute or burn credits!
-        assert!(ingest_stage
+        assert_eq!(first_agent.status, "waiting_approval");
+        assert_eq!(first_agent.attempts, 0);
+        assert!(first_agent
             .error_message
             .as_deref()
             .unwrap_or("")
             .contains("Budget Circuit Breaker"));
 
-        // Verify BudgetExceeded event was emitted
         let mut saw_budget_event = false;
         while let Ok(ev) = rx.try_recv() {
             if matches!(ev, PipelineEvent::BudgetExceeded { scope, .. } if scope == "job") {
@@ -2543,74 +2035,19 @@ checkpoints:
     }
 
     #[tokio::test]
-    async fn retry_stage_writes_note_and_only_resets_target_stage() {
-        let (_tmp, runner) = setup_test_runner().await;
-
-        let job = runner
-            .create_job(CreateJobRequest {
-                channel_slug: "scp-pov".into(),
-                topic: Some("SCP-096".into()),
-                source_url: None,
-                auto_run: Some(false),
-            })
-            .await
-            .unwrap();
-
-        // Run until ScriptAndRisk checkpoint
-        let job = runner.run_job(&job.id).await.unwrap();
-        assert_eq!(job.status, "waiting_approval");
-
-        // Retry only ScriptAndRisk with a custom note
-        let job = runner
-            .retry_stage(
-                &job.id,
-                StageId::ScriptAndRisk,
-                RetryStageRequest {
-                    note: Some("Aumentar tensão psicológica no primeiro bloco".into()),
-                    auto_run: Some(true),
-                },
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(job.status, "waiting_approval");
-        let note_path = PathBuf::from(&job.work_dir).join("script_and_risk_retry_note.txt");
-        assert!(note_path.exists());
-        assert_eq!(
-            std::fs::read_to_string(note_path).unwrap(),
-            "Aumentar tensão psicológica no primeiro bloco"
-        );
-        // Earlier stages remain untouched (attempts == 1 for IngestDossier)
-        assert_eq!(
-            runner
-                .db()
-                .get_job_stage(&job.id, StageId::IngestDossier)
-                .await
-                .unwrap()
-                .attempts,
-            1
-        );
-    }
-
-    #[tokio::test]
     async fn consolidate_pitfall_appends_and_deduplicates() {
-        let (_tmp, runner) = setup_test_runner().await;
+        let (_tmp, runner) = setup_generic_runner().await;
 
         let resp1 = runner
-            .consolidate_pitfall("scp-pov", "- Nunca usar título com clickbait genérico\n")
+            .consolidate_pitfall("tech-didatico", "- Sempre falar com linguagem clara e acessível\n")
             .await
             .unwrap();
-        assert_eq!(resp1.total_rules, 2);
-        assert_eq!(
-            resp1.consolidated_rule,
-            "Nunca usar título com clickbait genérico"
-        );
+        assert_eq!(resp1.total_rules, 1);
 
-        // Duplicate (case-insensitive) should not increase rule count
         let resp2 = runner
-            .consolidate_pitfall("scp-pov", "nunca usar título com clickbait genérico")
+            .consolidate_pitfall("tech-didatico", "sempre falar com linguagem clara e acessível")
             .await
             .unwrap();
-        assert_eq!(resp2.total_rules, 2);
+        assert_eq!(resp2.total_rules, 1);
     }
 }

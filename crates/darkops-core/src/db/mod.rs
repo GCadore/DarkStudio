@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::config::ChannelConfig;
 use crate::error::{AppError, Result};
 use crate::models::{
-    ChannelRow, JobRow, JobStageRow, JobStatus, NewUsageEntry, StageCostSummary, StageId,
-    StageStatus, UsageLedgerRow,
+    ChannelRow, JobRow, JobStageRow, JobStatus, NewUsageEntry, StageCostSummary, StageStatus,
+    UsageLedgerRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -114,13 +114,29 @@ impl Database {
         .ok_or_else(|| AppError::NotFound(format!("Canal '{slug}' não encontrado")))
     }
 
+    pub async fn delete_channel(&self, slug: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM jobs WHERE channel_slug = ?")
+            .bind(slug)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM channels WHERE slug = ?")
+            .bind(slug)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn create_job(
         &self,
         id: &str,
         channel_slug: &str,
         topic: &str,
+        brief: Option<&str>,
         source_url: Option<&str>,
         work_dir: &str,
+        stage_ids: &[String],
     ) -> Result<JobRow> {
         let now = Utc::now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
@@ -128,15 +144,16 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO jobs (
-                id, channel_slug, topic, source_url, status, discard_reason,
-                work_dir, total_cost_usd, created_at, updated_at
+                id, channel_slug, topic, brief, source_url, status, discard_reason,
+                work_dir, total_cost_usd, context_cleared, context_cleared_at, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, NULL, ?, 0.0, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, 0.0, 0, NULL, ?, ?)
             "#,
         )
         .bind(id)
         .bind(channel_slug)
         .bind(topic)
+        .bind(brief)
         .bind(source_url)
         .bind(JobStatus::Queued.as_str())
         .bind(work_dir)
@@ -145,7 +162,7 @@ impl Database {
         .execute(&mut *tx)
         .await?;
 
-        for stage in StageId::ALL {
+        for stage_id in stage_ids {
             sqlx::query(
                 r#"
                 INSERT INTO job_stages (job_id, stage, status, attempts)
@@ -153,7 +170,7 @@ impl Database {
                 "#,
             )
             .bind(id)
-            .bind(stage.as_str())
+            .bind(stage_id)
             .bind(StageStatus::Pending.as_str())
             .execute(&mut *tx)
             .await?;
@@ -161,6 +178,19 @@ impl Database {
 
         tx.commit().await?;
         self.get_job(id).await
+    }
+
+    pub async fn mark_job_context_cleared(&self, job_id: &str, cleared_at: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE jobs SET context_cleared = 1, context_cleared_at = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(cleared_at)
+        .bind(&now)
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn get_job(&self, job_id: &str) -> Result<JobRow> {
@@ -265,23 +295,23 @@ impl Database {
         Ok(rows)
     }
 
-    pub async fn get_job_stage(&self, job_id: &str, stage: StageId) -> Result<JobStageRow> {
+    pub async fn get_job_stage(&self, job_id: &str, stage: &str) -> Result<JobStageRow> {
         sqlx::query_as::<_, JobStageRow>(
             "SELECT * FROM job_stages WHERE job_id = ? AND stage = ?",
         )
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| {
             AppError::NotFound(format!(
-                "Etapa '{}' não encontrada para job '{}'",
+                "Etapa/Agente '{}' não encontrado para job '{}'",
                 stage, job_id
             ))
         })
     }
 
-    pub async fn mark_stage_running(&self, job_id: &str, stage: StageId) -> Result<i64> {
+    pub async fn mark_stage_running(&self, job_id: &str, stage: &str) -> Result<i64> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
@@ -293,7 +323,7 @@ impl Database {
         .bind(StageStatus::Running.as_str())
         .bind(&now)
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .execute(&self.pool)
         .await?;
 
@@ -304,7 +334,7 @@ impl Database {
     pub async fn mark_stage_waiting_approval(
         &self,
         job_id: &str,
-        stage: StageId,
+        stage: &str,
         artifact_path: Option<&str>,
         message: Option<&str>,
     ) -> Result<()> {
@@ -321,7 +351,7 @@ impl Database {
         .bind(message)
         .bind(&now)
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -330,7 +360,7 @@ impl Database {
     pub async fn mark_stage_approved(
         &self,
         job_id: &str,
-        stage: StageId,
+        stage: &str,
         artifact_path: Option<&str>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -345,13 +375,13 @@ impl Database {
         .bind(artifact_path)
         .bind(&now)
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    pub async fn mark_stage_skipped(&self, job_id: &str, stage: StageId) -> Result<()> {
+    pub async fn mark_stage_skipped(&self, job_id: &str, stage: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
@@ -363,13 +393,13 @@ impl Database {
         .bind(StageStatus::Skipped.as_str())
         .bind(&now)
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    pub async fn mark_stage_failed(&self, job_id: &str, stage: StageId, error: &str) -> Result<()> {
+    pub async fn mark_stage_failed(&self, job_id: &str, stage: &str, error: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
@@ -382,13 +412,13 @@ impl Database {
         .bind(error)
         .bind(&now)
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    pub async fn reset_stage_for_retry(&self, job_id: &str, stage: StageId) -> Result<()> {
+    pub async fn reset_stage_for_retry(&self, job_id: &str, stage: &str) -> Result<()> {
         sqlx::query(
             r#"
             UPDATE job_stages
@@ -398,7 +428,7 @@ impl Database {
         )
         .bind(StageStatus::Pending.as_str())
         .bind(job_id)
-        .bind(stage.as_str())
+        .bind(stage)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -434,33 +464,37 @@ mod tests {
     async fn db_creates_job_with_all_stages_and_tracks_usage() {
         let db = Database::connect_in_memory().await.unwrap();
         sqlx::query(
-            "INSERT INTO channels (slug, name, config_path, daily_budget_usd, active) VALUES ('scp-pov', 'POV SCP', 'channels/scp-pov/channel.yaml', 15.0, 1)",
+            "INSERT INTO channels (slug, name, config_path, daily_budget_usd, active) VALUES ('canal-a', 'Canal A', 'channels/canal-a/channel.yaml', 15.0, 1)",
         )
         .execute(db.pool())
         .await
         .unwrap();
 
+        let stage_ids = vec!["pesquisador".to_string(), "roteirista".to_string()];
         let job = db
             .create_job(
-                "scp-pov_20261210_01",
-                "scp-pov",
-                "SCP-173",
-                Some("https://scp-wiki.wikidot.com/scp-173"),
-                "jobs/scp-pov/scp-pov_20261210_01",
+                "canal-a_20261210_01",
+                "canal-a",
+                "Tema genérico",
+                Some("Brief inicial do ciclo"),
+                None,
+                "jobs/canal-a/canal-a_20261210_01",
+                &stage_ids,
             )
             .await
             .unwrap();
         assert_eq!(job.status, "queued");
+        assert_eq!(job.context_cleared, 0);
 
         let stages = db.list_job_stages(&job.id).await.unwrap();
-        assert_eq!(stages.len(), StageId::ALL.len());
+        assert_eq!(stages.len(), 2);
 
         db.record_usage(&NewUsageEntry {
             job_id: job.id.clone(),
-            channel_slug: "scp-pov".into(),
-            stage: "script_and_risk".into(),
+            channel_slug: "canal-a".into(),
+            stage: "pesquisador".into(),
             provider: "anthropic".into(),
-            model_or_endpoint: "claude-opus-4-6".into(),
+            model_or_endpoint: "claude-sonnet-4-6".into(),
             input_tokens: 1000,
             cached_tokens: 800,
             output_tokens: 500,
@@ -472,6 +506,6 @@ mod tests {
 
         let updated = db.get_job(&job.id).await.unwrap();
         assert!((updated.total_cost_usd - 0.125).abs() < 1e-6);
-        assert!((db.get_channel_daily_cost("scp-pov").await.unwrap() - 0.125).abs() < 1e-6);
+        assert!((db.get_channel_daily_cost("canal-a").await.unwrap() - 0.125).abs() < 1e-6);
     }
 }

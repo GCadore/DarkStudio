@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
@@ -9,18 +8,19 @@ use tracing_subscriber::EnvFilter;
 
 use darkops_core::api::build_router;
 use darkops_core::clients::Clients;
+use darkops_core::config::CreateChannelInput;
 use darkops_core::db::Database;
 use darkops_core::engine::PipelineRunner;
 use darkops_core::error::Result;
 use darkops_core::models::{
-    ApproveStageRequest, CreateJobRequest, PipelineEvent, RetryStageRequest, RuntimeConfig, StageId,
+    ApproveStageRequest, CreateJobRequest, PipelineEvent, RetryStageRequest, RuntimeConfig,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "darkops",
     version,
-    about = "DarkOps — Orquestrador Multi-Canal Determinístico (DAG) em Rust"
+    about = "DarkStudio — Orquestrador Multi-Canal de Agentes e Skills em Rust"
 )]
 struct Cli {
     /// Executa em modo dry-run (sem chamadas pagas reais, gera artefatos locais para teste)
@@ -33,7 +33,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inicia o servidor local Axum (REST API + SSE + Painel Web)
+    /// Inicia o servidor local Axum (REST API + SSE)
     Serve {
         #[arg(long)]
         host: Option<String>,
@@ -41,32 +41,48 @@ enum Commands {
         port: Option<u16>,
     },
 
-    /// Cria ou retoma um job e executa o DAG até o próximo checkpoint ou conclusão
+    /// Cria ou retoma um ciclo de vídeo e executa o DAG de agentes até o próximo checkpoint ou conclusão
     Run {
-        /// Slug do canal (ex: scp-pov)
+        /// Slug do canal (ex: meu-canal)
         #[arg(short, long)]
         channel: Option<String>,
-        /// Tema do vídeo (se omitido, inicia em modo descoberta / etapa 1)
+        /// Tema/título do vídeo
         #[arg(short, long)]
         topic: Option<String>,
-        /// URL fonte para ingestão Firecrawl (etapa 2)
+        /// Briefing detalhado gravado em bus/00_brief.md
+        #[arg(long)]
+        brief: Option<String>,
+        /// URL fonte para referência ou coleta web
         #[arg(long)]
         source_url: Option<String>,
-        /// Retoma um job existente pelo ID
+        /// Retoma um ciclo existente pelo ID
         #[arg(long)]
         job_id: Option<String>,
     },
 
-    /// Executa modo descoberta (Etapa 1: Market & Ideas) para um canal
-    Discover {
+    /// Gerencia canais genéricos (listar, criar ou excluir)
+    Channel {
+        #[command(subcommand)]
+        action: ChannelSubcommand,
+    },
+
+    /// Lista os agentes configurados de um canal e suas skills permitidas
+    Agents {
         #[arg(short, long)]
         channel: String,
     },
 
-    /// Aprova (ou descarta) uma etapa em checkpoint e opcionalmente retoma o DAG
+    /// Lista todas as skills disponíveis no catálogo (Globais, Canal e Hermes)
+    Skills {
+        #[arg(short, long)]
+        channel: Option<String>,
+    },
+
+    /// Aprova (ou descarta) o agente em checkpoint e opcionalmente retoma o DAG
     Approve {
         #[arg(short, long)]
         job: String,
+        /// ID do agente em checkpoint (ex: roteirista)
         #[arg(short, long)]
         stage: String,
         #[arg(long)]
@@ -83,7 +99,7 @@ enum Commands {
         no_continue: bool,
     },
 
-    /// Reexecuta apenas uma etapa específica do DAG (com nota opcional)
+    /// Reexecuta apenas um agente específico do DAG (com nota opcional)
     Retry {
         #[arg(short, long)]
         job: String,
@@ -93,7 +109,13 @@ enum Commands {
         note: Option<String>,
     },
 
-    /// Exibe o status de jobs ou o detalhamento de um job específico
+    /// Limpa manualmente o contexto de todos os agentes de um ciclo
+    ClearContext {
+        #[arg(short, long)]
+        job: String,
+    },
+
+    /// Exibe o status dos ciclos ou o detalhamento de um ciclo específico
     Status {
         #[arg(short, long)]
         job: Option<String>,
@@ -101,12 +123,60 @@ enum Commands {
         channel: Option<String>,
     },
 
-    /// Consolida um aprendizado humano em uma regra no skills/pitfalls.md do canal
+    /// Consolida uma diretriz humana em uma regra permanente no skills/pitfalls.md do canal
     Pitfall {
         #[arg(short, long)]
         channel: String,
         /// Anotação curta de aprendizado
         feedback: String,
+    },
+
+    /// Verifica ferramentas externas (FFmpeg, FFprobe, Blender, chaves .env) e instala automaticamente
+    Doctor {
+        /// Baixa e instala FFmpeg + FFprobe portáteis automaticamente
+        #[arg(long)]
+        install_ffmpeg: bool,
+        /// Instala Blender via gerenciador nativo do SO (winget/brew)
+        #[arg(long)]
+        install_blender: bool,
+    },
+
+    /// Escaneia, testa servidor ou importa configurações, chaves e skills do Hermes Agent (~/.hermes)
+    Hermes {
+        /// Diretório customizado do Hermes (padrão: ~/.hermes)
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
+        /// Importa chaves de API, provedor, modelos e skills do Hermes para o DarkStudio
+        #[arg(long)]
+        import: bool,
+        /// Testa conexão HTTP com o servidor local/gateway do Hermes
+        #[arg(long)]
+        ping: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ChannelSubcommand {
+    List,
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long)]
+        budget: Option<f64>,
+        #[arg(long)]
+        max_job_cost: Option<f64>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    Delete {
+        #[arg(long)]
+        slug: String,
     },
 }
 
@@ -150,13 +220,14 @@ async fn run_cli(cli: Cli) -> Result<()> {
 
             let app = build_router(runner);
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            info!("DarkOps API & Painel disponível em http://{addr}");
+            info!("DarkStudio API disponível em http://{addr}");
             axum::serve(listener, app).await?;
         }
 
         Commands::Run {
             channel,
             topic,
+            brief,
             source_url,
             job_id,
         } => {
@@ -172,11 +243,12 @@ async fn run_cli(cli: Cli) -> Result<()> {
                     .create_job(CreateJobRequest {
                         channel_slug,
                         topic,
+                        brief,
                         source_url,
                         auto_run: Some(false),
                     })
                     .await?;
-                println!("Job criado: {} (dir: {})", created.id, created.work_dir);
+                println!("Ciclo criado: {} (dir: {})", created.id, created.work_dir);
                 created.id
             };
 
@@ -184,21 +256,82 @@ async fn run_cli(cli: Cli) -> Result<()> {
             print_job_summary(&runner, &updated.id).await?;
         }
 
-        Commands::Discover { channel } => {
-            let created = runner
-                .create_job(CreateJobRequest {
-                    channel_slug: channel,
-                    topic: None,
-                    source_url: None,
-                    auto_run: Some(false),
-                })
-                .await?;
-            println!(
-                "Job de descoberta criado: {} (dir: {})",
-                created.id, created.work_dir
-            );
-            let updated = runner.run_job(&created.id).await?;
-            print_job_summary(&runner, &updated.id).await?;
+        Commands::Channel { action } => match action {
+            ChannelSubcommand::List => {
+                let channels = runner.sync_channels().await?;
+                if channels.is_empty() {
+                    println!("Nenhum canal encontrado.");
+                } else {
+                    for ch in channels {
+                        let agents = ch.load_agents().unwrap_or_default();
+                        println!(
+                            "- {} (#{}) | idioma={} | agentes={} | budget=${:.2}/dia",
+                            ch.name,
+                            ch.slug,
+                            ch.language,
+                            agents.len(),
+                            ch.daily_budget_usd
+                        );
+                    }
+                }
+            }
+            ChannelSubcommand::Create {
+                name,
+                slug,
+                description,
+                language,
+                budget,
+                max_job_cost,
+                model,
+            } => {
+                let ch = runner
+                    .create_channel(CreateChannelInput {
+                        name,
+                        slug,
+                        description,
+                        language,
+                        daily_budget_usd: budget,
+                        max_job_cost_usd: max_job_cost,
+                        default_model: model,
+                    })
+                    .await?;
+                println!("Canal criado: {} (#{}) em {}", ch.name, ch.slug, ch.base_dir.display());
+            }
+            ChannelSubcommand::Delete { slug } => {
+                runner.delete_channel(&slug).await?;
+                println!("Canal '#{slug}' removido.");
+            }
+        },
+
+        Commands::Agents { channel } => {
+            let agents = runner.list_channel_agents(&channel)?;
+            println!("\n=== Agentes de #{channel} ===");
+            for a in agents {
+                println!(
+                    "  [{}] {} ({}) -> {} | deps={:?} | skills={:?} | checkpoint={}",
+                    a.order,
+                    a.name,
+                    a.id,
+                    a.output_file,
+                    a.depends_on,
+                    a.allowed_skills,
+                    a.requires_approval
+                );
+            }
+        }
+
+        Commands::Skills { channel } => {
+            let skills = runner.list_skills(channel.as_deref())?;
+            println!("\n=== Biblioteca de Skills ({}) ===", skills.len());
+            for s in skills {
+                println!(
+                    "  - {:<32} [{}] {} ({})",
+                    s.id,
+                    s.scope.label(),
+                    s.name,
+                    s.description
+                );
+            }
         }
 
         Commands::Approve {
@@ -211,11 +344,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
             discard_reason,
             no_continue,
         } => {
-            let stage_id = StageId::from_str(&stage)?;
             let updated = runner
                 .approve_stage(
                     &job,
-                    stage_id,
+                    &stage,
                     ApproveStageRequest {
                         selection: None,
                         edited_content: None,
@@ -232,11 +364,10 @@ async fn run_cli(cli: Cli) -> Result<()> {
         }
 
         Commands::Retry { job, stage, note } => {
-            let stage_id = StageId::from_str(&stage)?;
             let updated = runner
                 .retry_stage(
                     &job,
-                    stage_id,
+                    &stage,
                     RetryStageRequest {
                         note,
                         auto_run: Some(true),
@@ -246,22 +377,34 @@ async fn run_cli(cli: Cli) -> Result<()> {
             print_job_summary(&runner, &updated.id).await?;
         }
 
+        Commands::ClearContext { job } => {
+            let report = runner.clear_cycle_contexts(&job, "manual_cli").await?;
+            println!(
+                "Contexto limpo para '{}': {} agente(s) limpo(s), ativos restantes={}, arquivos de sessão restantes={}",
+                report.cycle_id,
+                report.agents_cleared.len(),
+                report.remaining_active_contexts,
+                report.remaining_session_files
+            );
+        }
+
         Commands::Status { job, channel } => {
             if let Some(job_id) = job {
                 print_job_summary(&runner, &job_id).await?;
             } else {
                 let jobs = runner.db().list_jobs(channel.as_deref()).await?;
                 if jobs.is_empty() {
-                    println!("Nenhum job encontrado.");
+                    println!("Nenhum ciclo encontrado.");
                 } else {
                     println!(
-                        "{:<28} {:<12} {:<18} {:<10} {}",
-                        "JOB ID", "CANAL", "STATUS", "CUSTO USD", "TEMA"
+                        "{:<28} {:<16} {:<18} {:<10} {:<10} {}",
+                        "CICLO ID", "CANAL", "STATUS", "CONTEXTO", "CUSTO USD", "TEMA"
                     );
                     for j in jobs {
+                        let ctx_lbl = if j.context_cleared != 0 { "Limpo" } else { "Ativo" };
                         println!(
-                            "{:<28} {:<12} {:<18} ${:<9.4} {}",
-                            j.id, j.channel_slug, j.status, j.total_cost_usd, j.topic
+                            "{:<28} {:<16} {:<18} {:<10} ${:<9.4} {}",
+                            j.id, j.channel_slug, j.status, ctx_lbl, j.total_cost_usd, j.topic
                         );
                     }
                 }
@@ -271,9 +414,90 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Pitfall { channel, feedback } => {
             let resp = runner.consolidate_pitfall(&channel, &feedback).await?;
             println!(
-                "Pitfall consolidado para '{}':\n  - {}\nTotal de regras: {} ({})",
+                "Regra consolidada para '{}':\n  - {}\nTotal de regras: {} ({})",
                 resp.channel_slug, resp.consolidated_rule, resp.total_rules, resp.pitfalls_path
             );
+        }
+
+        Commands::Doctor {
+            install_ffmpeg,
+            install_blender,
+        } => {
+            if install_ffmpeg {
+                println!("Baixando e instalando FFmpeg + FFprobe portáteis...");
+                let path = darkops_core::tools::install_ffmpeg_portable().await?;
+                println!("FFmpeg instalado em: {}", path.display());
+            }
+            if install_blender {
+                println!("Instalando Blender via gerenciador nativo...");
+                let msg = darkops_core::tools::install_blender().await?;
+                println!("{msg}");
+            }
+            let report = darkops_core::tools::diagnose_environment();
+            println!("\n=== DarkStudio Doctor ===");
+            println!("Diretório portátil: {}", report.managed_bin_dir);
+            for tool in [&report.ffmpeg, &report.ffprobe, &report.blender] {
+                let status = if tool.installed { "OK" } else { "AUSENTE" };
+                println!(
+                    "  - {:<8} [{}] ({}) {}",
+                    tool.name,
+                    status,
+                    tool.source,
+                    tool.path.as_deref().unwrap_or("-")
+                );
+            }
+            println!("\nChaves de API (.env):");
+            for k in &report.api_keys {
+                let status = if k.configured { "OK" } else { "VAZIA" };
+                println!("  - {:<20} [{}] {}", k.key, status, k.preview);
+            }
+        }
+
+        Commands::Hermes { dir, import, ping } => {
+            let scan = darkops_core::hermes::scan_hermes_installation(dir.as_deref());
+            println!("\n=== Ponte Hermes Agent ===");
+            println!(
+                "Perfil: {} [{}]",
+                scan.hermes_dir,
+                if scan.exists { "ENCONTRADO" } else { "NÃO ENCONTRADO" }
+            );
+            println!(
+                "Arquivos: config.yaml={} | .env={} | auth.json={} | SOUL.md={}",
+                scan.has_config_yaml, scan.has_env_file, scan.has_auth_json, scan.has_soul_md
+            );
+            println!(
+                "Modelo: {} (provedor: {})",
+                scan.default_model.as_deref().unwrap_or("-"),
+                scan.provider.as_deref().unwrap_or("-")
+            );
+            println!(
+                "Chaves detectadas: {} | Skills detectadas: {}",
+                scan.secrets.len(),
+                scan.skills.len()
+            );
+
+            if let Some(url) = ping {
+                let target = if url.trim().is_empty() {
+                    scan.server_url.clone()
+                } else {
+                    url
+                };
+                let status = darkops_core::hermes::test_hermes_server(&target, None).await;
+                println!("Ping {}: {}", status.endpoint, status.message);
+            }
+
+            if import {
+                let env_path = std::path::PathBuf::from(".env");
+                let mut opts = darkops_core::hermes::HermesImportOptions::default();
+                opts.skills_dir = Some(runtime.skills_dir.clone());
+                let res = darkops_core::hermes::import_from_hermes(
+                    dir.as_deref(),
+                    &env_path,
+                    &runtime.channels_dir,
+                    &opts,
+                )?;
+                println!("✓ {}", res.summary);
+            }
         }
     }
 
@@ -282,16 +506,23 @@ async fn run_cli(cli: Cli) -> Result<()> {
 
 async fn print_job_summary(runner: &PipelineRunner, job_id: &str) -> Result<()> {
     let detail = runner.get_job_detail(job_id).await?;
-    println!("\n=== Job: {} ===", detail.job.id);
+    println!("\n=== Ciclo: {} ===", detail.job.id);
     println!(
-        "Canal: {} | Status: {} | Custo Total: ${:.4}",
-        detail.job.channel_slug, detail.job.status, detail.job.total_cost_usd
+        "Canal: {} | Status: {} | Contexto: {} | Custo Total: ${:.4}",
+        detail.job.channel_slug,
+        detail.job.status,
+        if detail.job.context_cleared != 0 {
+            "LIMPO"
+        } else {
+            "ATIVO"
+        },
+        detail.job.total_cost_usd
     );
     if !detail.job.topic.is_empty() {
         println!("Tema: {}", detail.job.topic);
     }
     println!("Diretório: {}", detail.job.work_dir);
-    println!("\nEtapas:");
+    println!("\nAgentes do Ciclo:");
     for st in &detail.stages {
         let err_suffix = st
             .error_message
@@ -299,7 +530,7 @@ async fn print_job_summary(runner: &PipelineRunner, job_id: &str) -> Result<()> 
             .map(|e| format!(" | msg: {e}"))
             .unwrap_or_default();
         println!(
-            "  - {:<16} {:<18} tentativas={} artefato={}{}",
+            "  - {:<20} {:<18} tentativas={} artefato={}{}",
             st.stage,
             st.status,
             st.attempts,
@@ -307,20 +538,23 @@ async fn print_job_summary(runner: &PipelineRunner, job_id: &str) -> Result<()> 
             err_suffix
         );
     }
-    if !detail.cost_breakdown.is_empty() {
-        println!("\nTelemetria de Custo:");
-        for c in &detail.cost_breakdown {
-            println!(
-                "  - {:<16} ({:<10}) in={} cached={} out={} units={:.1} cost=${:.4}",
-                c.stage,
-                c.provider,
-                c.input_tokens,
-                c.cached_tokens,
-                c.output_tokens,
-                c.units,
-                c.cost_usd
-            );
-        }
+    println!("\nArquivos no Barramento (bus/):");
+    for f in &detail.bus_files {
+        println!(
+            "  - {:<24} de={:<14} para={:?} ({} bytes)",
+            f.filename,
+            f.from_agent.as_deref().unwrap_or("-"),
+            f.to_agents,
+            f.bytes
+        );
+    }
+    if let Some(cleanup) = &detail.context_cleanup {
+        println!(
+            "\nAuditoria de Limpeza de Contexto: clean={} | agentes limpos={} | motivo={}",
+            cleanup.all_contexts_clean,
+            cleanup.agents_cleared.len(),
+            cleanup.reason
+        );
     }
     Ok(())
 }

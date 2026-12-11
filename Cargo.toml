@@ -22,6 +22,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ab_glyph = "0.2"
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 tracing = "0.1"
@@ -30,8 +31,9 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 thiserror = "2.0"
 dotenvy = "0.15"
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+gpui = "0.2.2"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-mp3", "symphonia-wav"] }
 tempfile = "3.14"
 wiremock = "0.6"
 tower = { version = "0.5", features = ["util"] }

@@ -27,6 +27,10 @@ impl Clients {
                 cfg.anthropic_base_url.clone(),
                 cfg.openai_api_key.clone(),
                 cfg.openai_base_url.clone(),
+            )
+            .with_provider_routing(
+                cfg.llm_provider.clone(),
+                cfg.default_model_override.clone(),
             ),
             firecrawl: FirecrawlClient::new(
                 cfg.firecrawl_url.clone(),

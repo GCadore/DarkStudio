@@ -11,7 +11,7 @@ path = "src/main.rs"
 [dependencies]
 darkops-core = { path = "../darkops-core" }
 gpui.workspace = true
-gpui_platform.workspace = true
+rodio.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
